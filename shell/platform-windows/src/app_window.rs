@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTCOLOR, LR_SHARED,
     LoadCursorW, LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage,
     RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SM_CXPADDEDBORDER, SM_CXSMICON, SM_CYFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_INITMENU, WM_DESTROY,
@@ -73,6 +73,7 @@ use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
 use crate::gdi_dib::DibSurface;
+use crate::glass_menu::ThreadPriorityGuard;
 use crate::ole_drag::OleInitGuard;
 use crate::tracker::to_wide_null;
 use crate::window::DwmVsyncPacer;
@@ -278,6 +279,18 @@ pub(crate) fn is_immersive_color_section(section: Option<&str>) -> bool {
         None => true,
         Some(sec) => sec.eq_ignore_ascii_case("ImmersiveColorSet"),
     }
+}
+
+/// Whether a `WM_DEVICECHANGE` is of a disk that came or went.
+fn is_disk_change(wparam: WPARAM, lparam: LPARAM) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DEV_BROADCAST_HDR,
+    };
+    let came_or_went = [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&(wparam.0 as u32));
+    // SAFETY: With these two Windows gives a header that lives as long as the message.
+    came_or_went
+        && lparam.0 != 0
+        && unsafe { (*(lparam.0 as *const DEV_BROADCAST_HDR)).dbch_devicetype } == DBT_DEVTYP_VOLUME
 }
 
 /// Whether a `WM_SETTINGCHANGE` `lparam` names the app theme section (or nothing).
@@ -600,9 +613,13 @@ pub enum AppWindowEvent {
     SystemMotionChanged(bool),
     /// The desktop wallpaper changed.
     WallpaperChanged,
+    /// A disk was put in or taken out.
+    DisksChanged,
     /// The user finished moving or resizing the window.
     MoveFinished,
     ExternalDrop(Vec<PathBuf>),
+    /// Files of another window are held over this one, at a point of it; `None` when no longer.
+    FilesOver(Option<(f32, f32)>),
     WorkerWake,
     AnimationTick,
     SmokeTimeout,
@@ -679,7 +696,12 @@ pub struct MakoAppWindow {
     host_backdrop: Option<HostBackdrop>,
     dcomp_ctx: Option<Arc<DCompContext>>,
     vsync_pacer: DwmVsyncPacer,
+    /// While something moves in the window: with a game or a build at work, its frames would
+    /// wait for a processor and come late.
+    moving_priority: Option<ThreadPriorityGuard>,
     anim_active: bool,
+    /// A test's, open for a moment: it appears without taking the focus or covering the screen.
+    quiet: bool,
     tracking_leave: bool,
     /// The first half of a character that comes in two (`whole_character`).
     half_typed: u16,
@@ -750,7 +772,7 @@ impl MakoAppWindow {
 
         let wide_title = to_wide_null(&config.title);
         let min_w = config.min_size.0.max(240);
-        let min_h = config.min_size.1.max(160);
+        let min_h = config.min_size.1.max(96);
         PENDING_MIN_SIZE.set((min_w, min_h));
         let create_hwnd = |ex_style, win_style: WINDOW_STYLE| {
             // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
@@ -825,7 +847,9 @@ impl MakoAppWindow {
             host_backdrop,
             dcomp_ctx,
             vsync_pacer,
+            moving_priority: None,
             anim_active: false,
+            quiet: false,
             tracking_leave: false,
             half_typed: 0,
             show_on_loop_start: show,
@@ -866,7 +890,12 @@ impl MakoAppWindow {
     /// Shows the window the first time, after its first frame is drawn: asks the shell to
     /// cover the screen first, so it opens like a window brought forward from the Dock.
     /// Takes `hwnd`, not `&self`: the window's messages are handled while it waits and shows.
-    fn show_opening(hwnd: HWND) {
+    fn show_opening(hwnd: HWND, quiet: bool) {
+        if quiet {
+            // SAFETY: Displays the app window, and leaves the focus where it is.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            return;
+        }
         crate::win_anim::opening::request_cover(hwnd);
         // SAFETY: Displays and activates the app window.
         unsafe {
@@ -1193,10 +1222,23 @@ impl MakoAppWindow {
             return;
         }
         self.anim_active = active;
+        self.moving_priority = active.then(ThreadPriorityGuard::boost_above_normal);
         self.vsync_pacer.set_active(active);
     }
 
-    pub fn start_smoke_timer(&self, ms: u32) {
+    /// When the refresh came that the animation tick being handled is for. Animations go by it:
+    /// how soon the thread got to the tick is not how long a frame was on the display.
+    pub fn refreshed_at(&self) -> std::time::Instant {
+        self.vsync_pacer.last_tick().map_or_else(std::time::Instant::now, |tick| tick.posted)
+    }
+
+    /// Has the window open without taking the focus.
+    pub(crate) fn open_quietly(&mut self) {
+        self.quiet = true;
+    }
+
+    pub fn start_smoke_timer(&mut self, ms: u32) {
+        self.quiet = true;
         // SAFETY: One-shot smoke test exit timer.
         let _ = unsafe { SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms.max(50), None) };
     }
@@ -1283,12 +1325,13 @@ impl MakoAppWindow {
         // First frame while still hidden, then show it.
         // SAFETY: Read-only visibility query.
         if show_on_loop_start && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            {
+            let quiet = {
                 let mut guard = ctx.borrow_mut();
                 let DynLoopContext { window, handler } = &mut *guard;
                 handler.on_event(window, AppWindowEvent::PaintRequested);
-            }
-            Self::show_opening(hwnd);
+                window.quiet
+            };
+            Self::show_opening(hwnd, quiet);
         }
 
         let mut msg = MSG::default();
@@ -1347,11 +1390,14 @@ fn files_dragged(ctx: &mut DynLoopContext<'_>) -> isize {
         return 0;
     };
     let taken = step.offer.has_files() && step.phase != Phase::Leave;
+    let at = taken.then_some((step.at.0 as f32, step.at.1 as f32));
+    ctx.handler.on_event(ctx.window, AppWindowEvent::FilesOver(at));
     if taken && step.phase == Phase::Drop {
         let paths = step.take_files();
         if !paths.is_empty() {
             ctx.handler.on_event(ctx.window, AppWindowEvent::ExternalDrop(paths));
         }
+        ctx.handler.on_event(ctx.window, AppWindowEvent::FilesOver(None));
     }
     step.effect = if taken { step.copies() } else { windows::Win32::System::Ole::DROPEFFECT_NONE };
     answer_step(step);
@@ -1690,6 +1736,12 @@ unsafe extern "system" fn app_wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE => {
+            if is_disk_change(wparam, lparam) {
+                ctx.handler.on_event(ctx.window, AppWindowEvent::DisksChanged);
+            }
+            LRESULT(1)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
             ctx.handler
                 .on_event(ctx.window, AppWindowEvent::MoveFinished);
@@ -1818,8 +1870,8 @@ unsafe extern "system" fn app_wnd_proc(
             let mut mods = current_modifiers();
             mods.ctrl |= (fw_keys & 0x0008) != 0;
             mods.shift |= (fw_keys & 0x0004) != 0;
-            let mut pt = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut pt) };
+            // Where the pointer was when the wheel turned, not where it is by now.
+            let mut pt = POINT { x: i32::from(lparam.0 as i16), y: i32::from((lparam.0 >> 16) as i16) };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
             let (dx, dy) = if msg == WM_MOUSEWHEEL {
                 (0.0, delta)

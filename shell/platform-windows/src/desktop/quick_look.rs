@@ -519,6 +519,7 @@ fn entry_of(path: &Path) -> FileEntry {
         },
         modified_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.modified().ok())),
         created_unix_secs: unix_secs(meta.as_ref().and_then(|m| m.created().ok())),
+        accessed_unix_secs: 0,
         extension,
     };
     FileEntry::from_raw(raw, Vec::new())

@@ -60,3 +60,11 @@ control::tests::a_client_that_says_nothing_holds_nobody_up_for_long
 
 [shell/platform-windows/src/island shell/shell-core/src/island]
 island::lyrics::tests::without_words_by_its_name_it_is_looked_for_in_other_ways_and_then_there_are_none
+
+[shell/finder-render crates/mako-ui]
+finder_renderer::tests::what_is_drawn_in_parts_is_what_a_whole_drawing_gives
+sidebar_glyphs::tests::every_icon_has_its_own_mask_at_every_size
+sidebar_glyphs::tests::no_icon_is_cut_at_the_edges
+
+[shell/platform-windows/src/finder_ipc shell/shell-ipc]
+finder_ipc::tests::one_that_says_nothing_holds_nobody_up_for_long

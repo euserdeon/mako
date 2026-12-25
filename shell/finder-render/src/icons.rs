@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use finder_core::{FileKind, FinderTheme, FinderThemeMode, SidebarIconKind, SpecialFolderGlyph};
 use shell_core::IconBitmap;
+use shell_ports::DiskKind;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
@@ -15,7 +16,7 @@ pub use mako_ui::icons::ToolbarIconKind;
 /// Visual category for procedural macOS-style file icons inside `MacIconAtlas`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileIconVariant {
-    Drive,
+    Drive(DiskKind),
     Pdf,
     Image,
     Audio,
@@ -53,7 +54,7 @@ impl FileIconVariant {
             _ => {}
         }
         match kind {
-            FileKind::Drive => Self::Drive,
+            FileKind::Drive(kind) => Self::Drive(kind),
             FileKind::Pdf => Self::Pdf,
             FileKind::Image => Self::Image,
             FileKind::Audio => Self::Audio,
@@ -72,7 +73,7 @@ impl FileIconVariant {
     pub const fn is_macos_styled(self) -> bool {
         matches!(
             self,
-            Self::Drive
+            Self::Drive(_)
                 | Self::Pdf
                 | Self::Image
                 | Self::Audio
@@ -698,6 +699,9 @@ pub fn frame_pdf_thumbnail(raw: &IconBitmap, target_size: u32) -> IconBitmap {
 
 /// Renders a crisp minimalist macOS Tahoe procedural SDF icon tailored to each `FileIconVariant`.
 fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
+    if let FileIconVariant::Drive(kind) = variant {
+        return crate::disk_art::icon(kind, size);
+    }
     let s = size as usize;
     let sf = size as f32;
     let mut px = vec![0u32; s * s];
@@ -706,45 +710,6 @@ fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
     let sh_dy = sf * 0.032;
     let sh_spread = (sf * 0.095).max(2.2);
     let hairline = ColorRgb::new(0.81, 0.82, 0.86);
-
-    if variant == FileIconVariant::Drive {
-        // Sleek silver/metallic macOS volume icon
-        let top = ColorRgb::new(0.86, 0.88, 0.91);
-        let bot = ColorRgb::new(0.58, 0.61, 0.67);
-        for y in 0..s {
-            let fy = y as f32 + 0.5;
-            let vt = (fy / sf).clamp(0.0, 1.0);
-            let col = top.lerp(bot, vt);
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let d = sdf_box(fx - cx, fy - sf * 0.52, sf * 0.40, sf * 0.29, sf * 0.10);
-                let d_sh = sdf_box(
-                    fx - cx,
-                    fy - sf * 0.52 - sh_dy,
-                    sf * 0.40,
-                    sf * 0.29,
-                    sf * 0.10,
-                );
-                let mut out = pack_premul_argb(
-                    ColorRgb::BLACK,
-                    soft_card_shadow_alpha(d_sh, sh_spread, 0.18),
-                );
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 1e-3 {
-                    let led =
-                        ((fx - sf * 0.74).powi(2) + (fy - sf * 0.66).powi(2)).sqrt() - sf * 0.048;
-                    let c = if led < 0.0 {
-                        ColorRgb::new(0.20, 0.82, 0.42)
-                    } else {
-                        col
-                    };
-                    out = blend_premul_over(out, pack_premul_argb(c, cov));
-                }
-                px[y * s + x] = out;
-            }
-        }
-        return IconBitmap::new(size, size, px);
-    }
 
     if variant == FileIconVariant::Audio {
         // Minimalist macOS Tahoe Audio tile: crisp white squircle card + centered soft-gray beamed eighth note

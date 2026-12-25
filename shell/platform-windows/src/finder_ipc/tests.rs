@@ -118,6 +118,9 @@ fn all_there_is_to_say() -> Vec<FinderMessage> {
         FinderMessage::SetDesktop { desktop: appearance.desktop },
         FinderMessage::SetIslandLyrics { on: true },
         FinderMessage::CustomIconsChanged,
+        FinderMessage::ClearClipboard,
+        FinderMessage::ShowClipboard,
+        FinderMessage::AddFolder { path: r"C:\Users\someone\Fotos é".into() },
     ]
 }
 

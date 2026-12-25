@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shell_core::i18n::{fill, finder_strings};
-use shell_ports::{DriveVolume, FsEntryRaw, KnownFolderKind};
+use shell_ports::{DiskKind, DriveVolume, FsEntryRaw, KnownFolderKind};
 
+use crate::search::SearchFilter;
 use crate::tags::TagColor;
 
 /// Active view presentation mode in Finder.
@@ -16,6 +17,13 @@ pub enum ViewMode {
     #[default]
     List,
     Columns,
+    /// One file, large, over a row with all of them.
+    Gallery,
+}
+
+impl ViewMode {
+    /// In the order of the menu.
+    pub const ALL: [Self; 4] = [Self::Icons, Self::List, Self::Columns, Self::Gallery];
 }
 
 /// Sortable columns in List View and ordering menu.
@@ -29,6 +37,39 @@ pub enum SortColumn {
     Modified,
     #[serde(rename = "date_added")]
     DateAdded,
+    /// When it was last opened.
+    LastOpened,
+    Tags,
+}
+
+impl SortColumn {
+    /// In the order of the menu.
+    pub const ALL: [Self; 7] = [
+        Self::Name,
+        Self::Kind,
+        Self::LastOpened,
+        Self::DateAdded,
+        Self::Modified,
+        Self::Size,
+        Self::Tags,
+    ];
+
+    pub fn label(self) -> &'static str {
+        let t = finder_strings();
+        match self {
+            Self::Name => t.name,
+            Self::Size => t.size,
+            Self::Kind => t.kind,
+            Self::Modified => t.date_modified,
+            Self::DateAdded => t.date_added,
+            Self::LastOpened => t.last_opened,
+            Self::Tags => t.tags_column,
+        }
+    }
+
+    pub const fn is_date(self) -> bool {
+        matches!(self, Self::Modified | Self::DateAdded | Self::LastOpened)
+    }
 }
 
 /// Sort direction for the active `SortColumn`.
@@ -54,7 +95,7 @@ impl SortOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileKind {
     Folder,
-    Drive,
+    Drive(DiskKind),
     Image,
     Document,
     Pdf,
@@ -68,7 +109,31 @@ pub enum FileKind {
     Unknown,
 }
 
+/// A kind of file a picture can be made into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureFormat {
+    Jpeg,
+    Png,
+}
+
+impl PictureFormat {
+    pub const ALL: [Self; 2] = [Self::Jpeg, Self::Png];
+
+    /// With its dot.
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => ".jpg",
+            Self::Png => ".png",
+        }
+    }
+}
+
 impl FileKind {
+    /// Whether it is a whole disk, of any kind.
+    pub fn is_drive(self) -> bool {
+        matches!(self, Self::Drive(_))
+    }
+
     /// Classifies an entry by directory flag and lowercase extension.
     pub fn from_extension(is_dir: bool, ext: &str) -> Self {
         if is_dir {
@@ -125,7 +190,7 @@ impl FileKind {
         let of = |text: &str, format: &str| fill(text, &[&format]);
         let plain = match self {
             Self::Folder => t.folder,
-            Self::Drive => t.volume,
+            Self::Drive(_) => t.volume,
             Self::Pdf => t.pdf_document,
             Self::Shortcut => t.alias,
             Self::Application => t.application,
@@ -237,6 +302,8 @@ pub struct FileEntry {
     pub size_bytes: u64,
     pub modified_unix_secs: i64,
     pub created_unix_secs: i64,
+    /// When it was last opened; 0 when nobody knows.
+    pub accessed_unix_secs: i64,
     pub extension: String,
     pub kind: FileKind,
     pub kind_label: String,
@@ -248,6 +315,11 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    /// When it came to its folder: as Windows has it, when it was created there.
+    pub fn added_unix_secs(&self) -> i64 {
+        if self.created_unix_secs > 0 { self.created_unix_secs } else { self.modified_unix_secs }
+    }
+
     pub fn from_raw(raw: FsEntryRaw, tags: Vec<TagColor>) -> Self {
         let ext = raw.extension.to_ascii_lowercase();
         let kind = FileKind::from_extension(raw.is_dir, &ext);
@@ -266,6 +338,7 @@ impl FileEntry {
             size_bytes: raw.size_bytes,
             modified_unix_secs: raw.modified_unix_secs,
             created_unix_secs: raw.created_unix_secs,
+            accessed_unix_secs: raw.accessed_unix_secs,
             extension: ext,
             kind,
             kind_label,
@@ -286,23 +359,26 @@ impl FileEntry {
             size_bytes: vol.total_bytes,
             modified_unix_secs: 0,
             created_unix_secs: 0,
+            accessed_unix_secs: 0,
             extension: String::new(),
-            kind: FileKind::Drive,
-            kind_label: if vol.is_removable {
-                finder_strings().removable_volume.to_string()
-            } else if vol.is_network {
-                finder_strings().network_volume.to_string()
-            } else {
-                finder_strings().local_volume.to_string()
-            },
+            kind: FileKind::Drive(vol.kind),
+            kind_label: match vol.kind {
+                DiskKind::Hard => finder_strings().local_volume,
+                DiskKind::External => finder_strings().removable_volume,
+                DiskKind::Optical => finder_strings().optical_volume,
+                DiskKind::Server => finder_strings().network_volume,
+            }
+            .to_string(),
             folder_glyph: SpecialFolderGlyph::Generic,
             tags: Vec::new(),
-            drive_total_bytes: Some(vol.total_bytes),
-            drive_free_bytes: Some(vol.free_bytes),
+            // A server that was not asked, or a disk that cannot be read, has none to tell.
+            drive_total_bytes: (vol.total_bytes > 0).then_some(vol.total_bytes),
+            drive_free_bytes: (vol.total_bytes > 0).then_some(vol.free_bytes),
         }
     }
 
     /// Cache key for live per-file thumbnails (images & PDFs), or `None` for non-previewable items.
+    /// A file that changed gets another, so that its old picture is not shown for it.
     pub fn thumbnail_cache_key(&self) -> Option<String> {
         if self.is_dir {
             return None;
@@ -311,7 +387,8 @@ impl FileEntry {
             || FileKind::is_previewable_pdf(&self.extension)
         {
             Some(format!(
-                "thumb:{}",
+                "thumb:{}:{}",
+                self.modified_unix_secs,
                 self.path.to_string_lossy().to_ascii_lowercase()
             ))
         } else {
@@ -341,10 +418,27 @@ pub enum FinderLocation {
     Applications,
     ThisPc,
     Tag(TagColor),
-    Search { root: PathBuf, query: String },
+    /// The Recycle Bin, of all disks.
+    Trash,
+    /// The files in `root`, or in all the disks when it is empty.
+    Search { root: PathBuf, query: String, filter: SearchFilter },
+}
+
+/// What the Recycle Bin is called to Windows, which is how others name it to the Finder.
+pub const TRASH_NAME: &str = "shell:RecycleBinFolder";
+
+/// Whether a file is in the Recycle Bin. There it has a name of Windows' own, and nothing is done to
+/// it but to look at it, put it back or delete it.
+pub fn is_in_the_trash(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
 }
 
 impl FinderLocation {
+    /// The place somebody else asks for by its path.
+    pub fn of_path(path: PathBuf) -> Self {
+        if path.as_os_str().eq_ignore_ascii_case(TRASH_NAME) { Self::Trash } else { Self::Directory(path) }
+    }
+
     /// Human-readable toolbar/tab title for this location.
     pub fn title(&self) -> String {
         match self {
@@ -353,6 +447,7 @@ impl FinderLocation {
             Self::Applications => finder_strings().applications.to_string(),
             Self::ThisPc => finder_strings().this_pc.to_string(),
             Self::Tag(color) => color.label().to_string(),
+            Self::Trash => finder_strings().recycle_bin.to_string(),
             Self::Search { query, .. } => fill(finder_strings().search_title, &[query]),
         }
     }
@@ -399,6 +494,8 @@ pub enum SidebarIconKind {
     Documents,
     /// A folder the user keeps in Favorites.
     Folder,
+    /// A search kept in Favorites.
+    SmartFolder,
     Downloads,
     Pictures,
     Music,
@@ -407,7 +504,31 @@ pub enum SidebarIconKind {
     OneDrive,
     ThisPc,
     Drive,
+    ExternalDrive,
+    OpticalDrive,
+    Server,
+    Trash,
+    /// The button that ejects a disk.
+    Eject,
     TagDot(TagColor),
+}
+
+impl SidebarIconKind {
+    /// Whether a row with this icon has the button that ejects a disk.
+    pub const fn has_eject(self) -> bool {
+        matches!(self, Self::ExternalDrive | Self::OpticalDrive | Self::Server)
+    }
+}
+
+impl From<DiskKind> for SidebarIconKind {
+    fn from(kind: DiskKind) -> Self {
+        match kind {
+            DiskKind::Hard => Self::Drive,
+            DiskKind::External => Self::ExternalDrive,
+            DiskKind::Optical => Self::OpticalDrive,
+            DiskKind::Server => Self::Server,
+        }
+    }
 }
 
 impl From<KnownFolderKind> for SidebarIconKind {
@@ -440,6 +561,8 @@ pub struct SidebarItem {
 /// Collapsible/grouped section rendered in the floating sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarSection {
+    /// What it is called in the settings, whatever the language.
+    pub key: &'static str,
     pub title: String,
     pub items: Vec<SidebarItem>,
 }

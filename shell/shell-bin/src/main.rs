@@ -2184,6 +2184,15 @@ mod windows_app {
             }
         }
 
+        /// The Recycle Bin, in the Finder that opens the user's folders.
+        fn open_trash(&self) {
+            if self.appearance.defaults.finder_for_mako_folders {
+                self.open_finder_at(PathBuf::from(platform_windows::trash::NAME));
+            } else {
+                spawn_open_recycle_bin();
+            }
+        }
+
         fn empty_trash(&self, window: &LayeredDockWindow) {
             match &self.role {
                 DockRole::Main(_) => spawn_empty_recycle_bin(window.hwnd()),
@@ -4791,9 +4800,7 @@ mod windows_app {
                     } else if let HitResult::Utility(u) = hit {
                         let util_kind = self.model.utilities().get(u).map(|it| it.kind.clone());
                         match util_kind {
-                            Some(DockUtilityKind::Trash { .. }) => {
-                                spawn_open_recycle_bin();
-                            }
+                            Some(DockUtilityKind::Trash { .. }) => self.open_trash(),
                             Some(DockUtilityKind::Minimized { window: win_id, .. }) => {
                                 // The window pours back out of its tile, whose slot closes.
                                 self.restore_tile_window(win_id);
@@ -5150,9 +5157,7 @@ mod windows_app {
                         }
                         ContextMenuAction::RestoreWindow(win_id) => self.restore_tile_window(win_id),
                         ContextMenuAction::CloseOneWindow(win_id) => self.close_window(win_id),
-                        ContextMenuAction::OpenTrash => {
-                            spawn_open_recycle_bin();
-                        }
+                        ContextMenuAction::OpenTrash => self.open_trash(),
                         ContextMenuAction::EmptyTrash => {
                             self.empty_trash(window);
                         }
@@ -5717,6 +5722,8 @@ mod windows_app {
                     let mut set_desktop = None;
                     let mut set_lyrics = None;
                     let mut calendar = false;
+                    let mut show_clipboard = false;
+                    let mut folders = Vec::new();
                     let mission_actions: Vec<MissionAction> =
                         main.mission_actions.try_iter().collect();
                     let strip_actions: Vec<TitleStripAction> =
@@ -5747,6 +5754,8 @@ mod windows_app {
                             FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
                             FinderMessage::SetIslandLyrics { on } => set_lyrics = Some(on),
                             FinderMessage::CustomIconsChanged => custom_icons::reload(),
+                            FinderMessage::ShowClipboard => show_clipboard = true,
+                            FinderMessage::AddFolder { path } => folders.push(path),
                             FinderMessage::ClearClipboard => {
                                 if let Some(clipboard) = &main.clipboard {
                                     clipboard.clear();
@@ -5816,6 +5825,15 @@ mod windows_app {
                         appearance.desktop.enabled = enabled;
                         self.apply_appearance(appearance, window);
                         spawn_notify_settings(appearance);
+                    }
+                    // The Finder looked whether it is a folder.
+                    let stacks = folders.iter().filter_map(|path| PinnedStack::from_folder_path(path));
+                    let added = stacks.map(|stack| self.model.pin_stack(stack)).filter(|&added| added).count();
+                    if added > 0 {
+                        self.stacks_changed(window);
+                    }
+                    if show_clipboard && !clipboard_panel_open() {
+                        self.apply_top_bar_effect(TopBarEffect::Clipboard, window);
                     }
                     if let Some(on) = set_lyrics {
                         let mut appearance = self.appearance;

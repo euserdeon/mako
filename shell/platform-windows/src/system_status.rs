@@ -2105,15 +2105,17 @@ fn build_active_info(win: &WindowInfo, eligible: &[&WindowInfo]) -> ActiveAppInf
         })
         .collect();
 
+    let menus = crate::app_menus::menus_of(win);
     ActiveAppInfo {
         app_id,
         display_name,
         exe_path: win.exe_path.clone(),
         hwnd: Some(win.id),
         pid: win.pid,
-        is_finder_or_desktop: is_finder,
+        // A window of the Finder has menus of its own, which say what can be done in it now.
+        is_finder_or_desktop: is_finder && menus == AppMenus::None,
         windows: app_windows,
-        menus: if is_finder { AppMenus::None } else { crate::app_menus::menus_of(win) },
+        menus,
     }
 }
 

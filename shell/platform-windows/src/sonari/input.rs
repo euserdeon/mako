@@ -1222,6 +1222,8 @@ impl AppWindowHandler for SonariApp {
                 return;
             }
             AppWindowEvent::WallpaperChanged
+            | AppWindowEvent::DisksChanged
+            | AppWindowEvent::FilesOver(_)
             | AppWindowEvent::ExternalDrop(_)
             | AppWindowEvent::KeyUp { .. }
             | AppWindowEvent::SystemMotionChanged(_) => {}

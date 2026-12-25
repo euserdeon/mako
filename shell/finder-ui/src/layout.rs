@@ -1,12 +1,14 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
 use finder_core::{
-    BatchRenameMode, FinderModel, QuickLookContent, SortColumn, ViewMode, path_breadcrumbs,
+    BatchRenameMode, FinderLocation, FinderModel, FinderTab, QuickLookContent, SidebarIconKind, SortColumn,
+    ViewMode, path_breadcrumbs,
 };
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
 use mako_ui::widgets::scrollbar::overlay_scrollbar_thumb;
 use mako_ui::widgets::toolbar::ToolbarMetrics;
+use shell_core::i18n::finder_strings;
 use shell_ui::RectF;
 
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
@@ -28,17 +30,112 @@ pub fn visible_index_range(
     (start, end)
 }
 
+/// [`visible_index_range`] of a group whose first row is `-scroll_offset` below the top.
+fn seen_of_group(total: usize, scroll_offset: f32, viewport_height: f32, row_height: f32, overscan: usize) -> (usize, usize) {
+    // What lies under the top has only what is left of the view.
+    let view = viewport_height + scroll_offset.min(0.0);
+    visible_index_range(total, scroll_offset, view, row_height, overscan)
+}
+
+/// Puts one group after another, each with its heading and as high as `height_of` its files, and
+/// says where the last ends.
+fn place_groups(
+    tab: &FinderTab,
+    heading: f32,
+    height_of: impl Fn(usize) -> f32,
+    places: &mut Vec<GroupPlace>,
+) -> f32 {
+    if tab.groups.is_empty() {
+        places.push(GroupPlace { start: 0, len: tab.visible_len(), top: 0.0 });
+        return height_of(tab.visible_len());
+    }
+    let mut top = 0.0;
+    for group in &tab.groups {
+        places.push(GroupPlace { start: group.start, len: group.len, top });
+        top += heading + height_of(group.len);
+    }
+    top
+}
+
+/// The columns of the list after the name. The files' own date gives way to the one they are
+/// sorted by, when that has no column.
+fn list_columns_shown(model: &FinderModel) -> Vec<SortColumn> {
+    let mut shown = model.config.list_columns.clone();
+    let sorted = model.active_sort().0;
+    if sorted.is_date()
+        && !shown.contains(&sorted)
+        && let Some(date) = shown.iter_mut().find(|column| **column == SortColumn::Modified)
+    {
+        *date = sorted;
+    }
+    shown
+}
+
+/// Two lines of a name, and one more of what the file is.
+fn icon_label_height(model: &FinderModel, s: f32) -> f32 {
+    let lines = if model.config.show_item_info { 34.0 + 15.0 } else { 34.0 };
+    (lines * s * model.config.text_scale()).round()
+}
+
 #[derive(Debug, Clone)]
 pub struct SidebarItemLayout {
     pub section_idx: usize,
     pub item_idx: usize,
     pub rect: RectF,
+    /// The button that ejects the row's disk.
+    pub eject: Option<RectF>,
+}
+
+/// The gallery: the chosen file, large, its name, and the row with all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GalleryLayout {
+    pub stage: RectF,
+    pub name: RectF,
+    pub strip: RectF,
+    /// How far from the next each file in the row is.
+    pub cell: f32,
+}
+
+impl GalleryLayout {
+    fn of(room: RectF, content_scale: f32, s: f32) -> Self {
+        let cell = (64.0 * content_scale).min(room.height * 0.4).round();
+        let strip_h = cell + (20.0 * s).round();
+        let strip = RectF::new(room.x, room.bottom() - strip_h, room.width, strip_h);
+        let name_h = (30.0 * s).round();
+        let name = RectF::new(room.x, strip.y - name_h, room.width, name_h);
+        let (side, top) = ((24.0 * s).round(), (20.0 * s).round());
+        let stage = RectF::new(
+            room.x + side,
+            room.y + top,
+            (room.width - side * 2.0).max(1.0),
+            (name.y - room.y - top - (8.0 * s).round()).max(1.0),
+        );
+        Self { stage, name, strip, cell }
+    }
+
+    /// How wide the row is with `files` in it.
+    fn length(&self, files: usize) -> f32 {
+        files as f32 * self.cell + self.margin() * 2.0
+    }
+
+    fn margin(&self) -> f32 {
+        (self.cell * 0.2).round()
+    }
+
+    /// Where a file is in the row, from the row's start.
+    pub fn place_of(&self, visible_idx: usize) -> f32 {
+        self.margin() + visible_idx as f32 * self.cell
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct SidebarSectionLayout {
     pub section_idx: usize,
     pub title_rect: RectF,
+    /// Where a click on the title folds the section.
+    pub title_row: RectF,
+    /// The part of the section that is seen while it opens or folds.
+    pub seen: Option<RectF>,
     pub items: Vec<SidebarItemLayout>,
 }
 
@@ -53,6 +150,7 @@ pub struct ToolbarLayout {
     pub view_icons_btn: RectF,
     pub view_list_btn: RectF,
     pub view_columns_btn: RectF,
+    pub view_gallery_btn: RectF,
     pub action_pill: RectF,
     pub action_share_btn: RectF,
     pub action_tag_btn: RectF,
@@ -81,6 +179,21 @@ pub struct ListRowLayout {
     pub visible_idx: usize,
     pub rect: RectF,
     pub pill_rect: RectF,
+}
+
+/// The heading of a group of files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupHeadingLayout {
+    pub group: usize,
+    pub rect: RectF,
+}
+
+/// Where the files of a group begin, from the top of them all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GroupPlace {
+    start: usize,
+    len: usize,
+    top: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,8 +251,121 @@ pub struct PathBarSegmentLayout {
     pub seg_idx: usize,
     pub label: String,
     pub rect: RectF,
-    pub is_drive: bool,
+    /// The icon of a place that is not a folder.
+    pub icon: Option<SidebarIconKind>,
     pub is_last: bool,
+}
+
+/// What a button of the strip does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripDeed {
+    EmptyTrash,
+    /// Searches all the disks.
+    SearchAll,
+    /// Searches the folder the search came from.
+    SearchHere,
+    FilterSearch,
+    SaveSearch,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripButton {
+    pub deed: StripDeed,
+    pub label: String,
+    pub rect: RectF,
+    /// It is the one chosen of those beside it.
+    pub chosen: bool,
+}
+
+/// The strip over the files where what is on show is no folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripLayout {
+    pub rect: RectF,
+    pub title: String,
+    pub title_rect: RectF,
+    pub buttons: Vec<StripButton>,
+}
+
+impl StripLayout {
+    /// The one for what `model` has on show, if it has one.
+    fn of(model: &FinderModel, rect: RectF, s: f32) -> Option<Self> {
+        let (tab, t) = (model.active_tab(), finder_strings());
+        let height = (24.0 * s).round();
+        let y = (rect.center_y() - height * 0.5).round();
+        let gap = (6.0 * s).round();
+        let mut buttons = Vec::new();
+        let mut right = rect.right() - gap;
+        let mut at_the_end = |deed, label: &str| {
+            let (label, width) = cut_to(label, rect.width * 0.4, s);
+            right -= width;
+            buttons.push(StripButton { deed, label, rect: RectF::new(right, y, width, height), chosen: false });
+            right -= gap;
+            right
+        };
+        let left = rect.x + (8.0 * s).round();
+        match &tab.location {
+            FinderLocation::Trash => {
+                let end = at_the_end(StripDeed::EmptyTrash, t.empty);
+                let title_rect = RectF::new(left, rect.y, (end - left).max(0.0), rect.height);
+                Some(Self { rect, title: tab.title(), title_rect, buttons })
+            }
+            FinderLocation::Search { root, query, filter } => {
+                let mut end = at_the_end(StripDeed::FilterSearch, filter.label().as_deref().unwrap_or(t.search_filter));
+                let everywhere = root.as_os_str().is_empty();
+                let home = if everywhere { tab.search_home.as_ref() } else { Some(root) };
+                let here = home.map(|folder| FinderLocation::Directory(folder.clone()).title());
+                let title_w = (wide_enough(t.search_in, s) - 20.0 * s).round();
+                let all_w = wide_enough(t.this_pc, s);
+                let saved = model.config.saved_searches.iter().any(|search| {
+                    search.root == *root && search.query == *query && search.filter == *filter
+                });
+                // Where there is no room for all, the word goes first and then the least needed.
+                let least = left + all_w + gap + here.as_ref().map_or(0.0, |_| 70.0 * s);
+                if !saved && end - gap - wide_enough(t.search_save, s) > least {
+                    end = at_the_end(StripDeed::SaveSearch, t.search_save);
+                }
+                let title_w = if least + title_w + gap <= end { title_w } else { 0.0 };
+                let mut x = left + title_w + if title_w > 0.0 { gap } else { 0.0 };
+                buttons.push(StripButton {
+                    deed: StripDeed::SearchAll,
+                    label: t.this_pc.to_string(),
+                    rect: RectF::new(x, y, all_w, height),
+                    chosen: everywhere,
+                });
+                x += all_w + gap;
+                if let Some(here) = here.filter(|_| end - x >= 60.0 * s) {
+                    let (label, width) = cut_to(&here, end - x, s);
+                    let rect = RectF::new(x, y, width, height);
+                    buttons.push(StripButton { deed: StripDeed::SearchHere, label, rect, chosen: !everywhere });
+                }
+                let title_rect = RectF::new(left, rect.y, title_w, rect.height);
+                Some(Self { rect, title: t.search_in.to_string(), title_rect, buttons })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn button(&self, deed: StripDeed) -> Option<&StripButton> {
+        self.buttons.iter().find(|button| button.deed == deed)
+    }
+}
+
+/// As much of `label` as a button no wider than `room` can say, and how wide that one is.
+fn cut_to(label: &str, room: f32, scale: f32) -> (String, f32) {
+    let whole = wide_enough(label, scale);
+    if whole <= room {
+        return (label.to_string(), whole);
+    }
+    let letters = ((room / scale - 28.0) / 7.6).floor().max(2.0) as usize - 1;
+    let cut: String = label.chars().take(letters).collect();
+    let cut = format!("{}\u{2026}", cut.trim_end());
+    let width = wide_enough(&cut, scale).min(room);
+    (cut, width)
+}
+
+/// The width of a button that says `label`, in any of the languages.
+fn wide_enough(label: &str, scale: f32) -> f32 {
+    ((label.chars().count() as f32 * 7.6 + 28.0) * scale).round()
 }
 
 #[derive(Debug, Clone)]
@@ -196,24 +422,35 @@ pub struct FinderLayout {
     // Top toolbar & optional tab bar
     pub toolbar: ToolbarLayout,
     pub tab_bar_rect: Option<RectF>,
+    /// Between the toolbar and the files, where what is on show is no folder.
+    pub strip: Option<StripLayout>,
     pub tabs: Vec<TabItemLayout>,
     pub new_tab_btn: Option<RectF>,
 
     // Main content area
     pub main_rect: RectF,
     pub list_header_rect: RectF,
-    pub list_columns: [ColumnHeaderLayout; 4],
+    /// The name first; the others are the user's choice.
+    pub list_columns: Vec<ColumnHeaderLayout>,
     pub content_viewport: RectF,
     pub path_bar_rect: Option<RectF>,
     pub path_segments: Vec<PathBarSegmentLayout>,
     pub path_bar_truncated: bool,
     pub status_bar_rect: RectF,
+    /// The track of the size of the icons, in the status bar.
+    pub icon_size_track: Option<RectF>,
 
     // Virtualized active view geometry
     pub row_height: f32,
     pub miller_row_height: f32,
     pub list_rows: Vec<ListRowLayout>,
     pub icon_cells: Vec<IconCellLayout>,
+    pub gallery: Option<GalleryLayout>,
+    pub group_headings: Vec<GroupHeadingLayout>,
+    /// Every group, on screen or not; one of them all when the files are not grouped.
+    group_places: Vec<GroupPlace>,
+    /// How high the heading of a group is; 0 when the files are not grouped.
+    heading_height: f32,
     pub icon_grid_cols: usize,
     pub icon_size: f32,
     pub icon_cell_height: f32,
@@ -224,6 +461,8 @@ pub struct FinderLayout {
     pub content_total_width: f32,
     pub scrollbar_track: RectF,
     pub scrollbar_thumb: Option<RectF>,
+    /// The offsets the files were placed at: of the view, across the columns, and of each column.
+    placed_at: (f32, f32, Vec<f32>),
 
     // Quick Look, Go to Folder & Batch Rename floating modals
     pub quick_look: Option<QuickLookLayout>,
@@ -252,15 +491,18 @@ impl FinderLayout {
         let h = height.max(320.0);
 
         // 1. Full-bleed macOS 27 Golden Gate translucent sidebar column (matches Settings & Calendar)
-        let sidebar_w = (model.config.sidebar_width * s)
-            .clamp(164.0 * s, (w * 0.38).max(168.0 * s))
-            .round();
+        let shows_sidebar = model.config.show_sidebar;
+        let sidebar_w = if shows_sidebar {
+            (model.config.sidebar_width * s).clamp(164.0 * s, (w * 0.38).max(168.0 * s)).round()
+        } else {
+            0.0
+        };
         let sidebar_rect = RectF::new(0.0, 0.0, sidebar_w, h);
         let sidebar_corner_radius = 0.0;
         let sidebar_resize_handle = RectF::new(
             sidebar_rect.right() - 4.0 * s,
             0.0,
-            8.0 * s,
+            if shows_sidebar { 8.0 * s } else { 0.0 },
             h,
         );
 
@@ -297,6 +539,7 @@ impl FinderLayout {
             sidebar_rect.width,
             (sidebar_rect.bottom() - sb_top - 8.0 * s).max(40.0),
         );
+        let sidebar_scroll = sidebar_scroll.round();
         let mut cursor_y = sidebar_scroll_viewport.y - sidebar_scroll;
         let mut sidebar_sections = Vec::with_capacity(model.sidebar_sections.len());
         // Rows and titles are as tall as macOS has them: 32, and the title low in its own.
@@ -304,7 +547,8 @@ impl FinderLayout {
         let header_h = (17.0 * s).round();
         let item_pad_x = (10.0 * s).round();
 
-        for (sec_idx, section) in model.sidebar_sections.iter().enumerate() {
+        let shown_sections = if shows_sidebar { model.sidebar_sections.as_slice() } else { &[] };
+        for (sec_idx, section) in shown_sections.iter().enumerate() {
             let title_h = if section.title.is_empty() { 0.0 } else { header_h };
             let title_rect = RectF::new(
                 sidebar_rect.x + item_pad_x + (6.0 * s).round(),
@@ -312,30 +556,41 @@ impl FinderLayout {
                 (sidebar_rect.width - 2.0 * item_pad_x - (6.0 * s).round()).max(40.0),
                 title_h,
             );
-            if title_h > 0.0 {
-                cursor_y += item_h;
-            }
+            let title_row = RectF::new(
+                sidebar_rect.x + item_pad_x,
+                cursor_y,
+                (sidebar_rect.width - item_pad_x * 2.0).max(40.0),
+                if title_h > 0.0 { item_h } else { 0.0 },
+            );
+            cursor_y += title_row.height;
 
-            let mut items = Vec::with_capacity(section.items.len());
-            for item_idx in 0..section.items.len() {
+            let open = model.section_open(section.key);
+            let (top, height) = (cursor_y, (section.items.len() as f32 * item_h * open).round());
+            let shown = if open > 0.0 { section.items.as_slice() } else { &[] };
+            let mut items = Vec::with_capacity(shown.len());
+            for (item_idx, item) in shown.iter().enumerate() {
                 let rect = RectF::new(
                     sidebar_rect.x + item_pad_x,
                     cursor_y,
                     (sidebar_rect.width - item_pad_x * 2.0).max(40.0),
                     item_h,
                 );
+                let side = (22.0 * s).round();
+                let eject = item.icon.has_eject().then(|| {
+                    let x = rect.right() - side - (5.0 * s).round();
+                    RectF::new(x, rect.y + ((item_h - side) * 0.5).round(), side, side)
+                });
                 items.push(SidebarItemLayout {
                     section_idx: sec_idx,
                     item_idx,
                     rect,
+                    eject,
                 });
                 cursor_y += item_h;
             }
-            sidebar_sections.push(SidebarSectionLayout {
-                section_idx: sec_idx,
-                title_rect,
-                items,
-            });
+            cursor_y = top + height;
+            let seen = (open < 1.0).then(|| RectF::new(sidebar_rect.x, top, sidebar_rect.width, height));
+            sidebar_sections.push(SidebarSectionLayout { section_idx: sec_idx, title_rect, title_row, seen, items });
         }
         let sidebar_content_height = (cursor_y + sidebar_scroll - sidebar_scroll_viewport.y).max(0.0);
 
@@ -351,7 +606,9 @@ impl FinderLayout {
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
         let cell_w = px(ToolbarMetrics::CELL);
         let nav_w = cell_w * 2.0;
-        let nav_pill = RectF::new((main_x + 12.0 * s).round(), pill_y, nav_w, pill_h);
+        // With no sidebar the window's buttons are on the toolbar, and it begins after them.
+        let nav_x = if shows_sidebar { main_x + 12.0 * s } else { traffic_lights.group_rect.right() + 16.0 * s };
+        let nav_pill = RectF::new(nav_x.round(), pill_y, nav_w, pill_h);
         let back_btn = RectF::new(nav_pill.x, nav_pill.y, cell_w, pill_h);
         let forward_btn = RectF::new(nav_pill.x + cell_w, nav_pill.y, cell_w, pill_h);
 
@@ -386,10 +643,10 @@ impl FinderLayout {
         let action_more_btn =
             RectF::new(action_pill.x + action_btn_w * 2.0, pill_y, action_btn_w, pill_h);
 
-        // Golden Gate segmented View Switcher track (Icons | List | Columns)
+        // Golden Gate segmented View Switcher track (Icons | List | Columns | Gallery)
         let seg_pad = px(ToolbarMetrics::SEGMENT_INSET);
         let view_seg_w = px(ToolbarMetrics::SEGMENT);
-        let view_track_w = view_seg_w * 3.0 + seg_pad * 2.0;
+        let view_track_w = view_seg_w * 4.0 + seg_pad * 2.0;
         let view_track = RectF::new(
             action_pill.x - btn_gap - view_track_w,
             pill_y,
@@ -400,6 +657,7 @@ impl FinderLayout {
         let view_icons_btn = RectF::new(view_track.x + seg_pad, pill_y, view_seg_w, pill_h);
         let view_list_btn = RectF::new(view_icons_btn.right(), pill_y, view_seg_w, pill_h);
         let view_columns_btn = RectF::new(view_list_btn.right(), pill_y, view_seg_w, pill_h);
+        let view_gallery_btn = RectF::new(view_columns_btn.right(), pill_y, view_seg_w, pill_h);
 
         let title_x = nav_pill.right() + px(ToolbarMetrics::TITLE_GAP);
         let title_w = (view_track.x - title_x - 10.0 * s).max(40.0);
@@ -415,6 +673,7 @@ impl FinderLayout {
             view_icons_btn,
             view_list_btn,
             view_columns_btn,
+            view_gallery_btn,
             action_pill,
             action_share_btn,
             action_tag_btn,
@@ -428,7 +687,7 @@ impl FinderLayout {
         let mut tab_bar_rect = None;
         let mut tabs_layout = Vec::new();
         let mut new_tab_btn = None;
-        if model.tabs.len() > 1 {
+        if model.tabs.len() > 1 || model.config.show_tab_bar {
             let tb_h = (28.0 * s).round();
             let tb_rect = RectF::new(main_x + 8.0 * s, content_top, main_w - 16.0 * s, tb_h);
             let plus_w = (26.0 * s).round();
@@ -460,9 +719,24 @@ impl FinderLayout {
             content_top = tb_rect.bottom() + (2.0 * s).round();
         }
 
+        // The strip that says what is on show where it is no folder, with what is done to all of it.
+        let strip_rect = RectF::new(main_x + 8.0 * s, content_top, main_w - 16.0 * s, (34.0 * s).round());
+        let strip = StripLayout::of(model, strip_rect, s);
+        if strip.is_some() {
+            content_top = strip_rect.bottom();
+        }
+
         // 4. Bottom Status Bar & optional Breadcrumb Path Bar directly above it
-        let status_h = (24.0 * s).round();
+        let status_h = if model.config.show_status_bar { (24.0 * s).round() } else { 0.0 };
         let status_bar_rect = RectF::new(main_x, h - status_h, main_w, status_h);
+        let has_track = model.config.show_status_bar
+            && model.config.view_mode == ViewMode::Icons
+            && main_w >= 380.0 * s;
+        let icon_size_track = has_track.then(|| {
+            let (width, height) = ((92.0 * s).round(), (3.0 * s).round().max(2.0));
+            let x = status_bar_rect.right() - width - (18.0 * s).round();
+            RectF::new(x, (status_bar_rect.center_y() - height * 0.5).round(), width, height)
+        });
         let (path_bar_rect, path_segments, path_bar_truncated, content_bottom) =
             if model.config.show_path_bar {
                 let pb_h = (26.0 * s).round();
@@ -475,11 +749,9 @@ impl FinderLayout {
                 let seg_widths: Vec<f32> = raw_segs
                     .iter()
                     .map(|seg| {
-                        let chars = seg.label.chars().count().clamp(1, 28) as f32;
-                        let icon_w = (14.0 * s).round();
-                        (icon_w + chars * (8.2 * s) + 18.0 * s)
-                            .clamp(48.0 * s, (220.0 * s).min(avail_w))
-                            .round()
+                        // The icon, the name in the size it is drawn, and the room around them.
+                        let name = mako_ui::typeface::about_wide(&seg.label, (11.5 * s).round());
+                        (name + 30.0 * s).min((220.0 * s).min(avail_w)).round()
                     })
                     .collect();
 
@@ -508,7 +780,11 @@ impl FinderLayout {
                         seg_idx: i,
                         label: seg.label.clone(),
                         rect: RectF::new(cursor_x, pill_y, w_pill, pill_h),
-                        is_drive: seg.is_drive,
+                        icon: match seg.location {
+                            FinderLocation::Trash => Some(SidebarIconKind::Trash),
+                            FinderLocation::Search { .. } => Some(SidebarIconKind::SmartFolder),
+                            _ => seg.is_drive.then_some(SidebarIconKind::Drive),
+                        },
                         is_last: i + 1 == raw_segs.len(),
                     });
                     cursor_x += w_pill + chev_w;
@@ -592,48 +868,40 @@ impl FinderLayout {
         let row_inset_x = (10.0 * s).round();
         let inner_w = (list_area_w - row_inset_x * 2.0).max(200.0);
 
-        let col_size_w = (model.config.list_column_widths[1] * s).min(inner_w * 0.22);
-        let col_kind_w = (model.config.list_column_widths[2] * s).min(inner_w * 0.28);
-        let col_date_w = (model.config.list_column_widths[3] * s).min(inner_w * 0.34);
-        let col_name_w = (inner_w - col_size_w - col_kind_w - col_date_w).max(120.0 * s);
-
-        let cx0 = main_x + row_inset_x;
-        let cx1 = cx0 + col_name_w;
-        let cx2 = cx1 + col_size_w;
-        let cx3 = cx2 + col_kind_w;
+        let shown = list_columns_shown(model);
+        // However many there are, the name keeps its room.
+        let most = if shown.len() > 3 { 3.0 / shown.len() as f32 } else { 1.0 };
+        let widths: Vec<f32> = shown
+            .iter()
+            .map(|&column| {
+                let part = match column {
+                    SortColumn::Size => 0.22,
+                    column if column.is_date() => 0.34,
+                    _ => 0.28,
+                };
+                (model.config.list_column_width(column) * s).min(inner_w * part * most)
+            })
+            .collect();
+        let col_name_w = widths.iter().fold(inner_w, |left, width| left - width).max(120.0 * s);
         let div_w = (8.0 * s).round();
-        let date_col = if model.active_sort().0 == SortColumn::DateAdded {
-            SortColumn::DateAdded
-        } else {
-            SortColumn::Modified
-        };
-        let list_columns = [
-            ColumnHeaderLayout {
-                column: SortColumn::Name,
-                rect: RectF::new(cx0, list_header_rect.y, col_name_w, list_header_h),
-                divider_rect: Some(RectF::new(cx1 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
-            },
-            ColumnHeaderLayout {
-                column: SortColumn::Size,
-                rect: RectF::new(cx1, list_header_rect.y, col_size_w, list_header_h),
-                divider_rect: Some(RectF::new(cx2 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
-            },
-            ColumnHeaderLayout {
-                column: SortColumn::Kind,
-                rect: RectF::new(cx2, list_header_rect.y, col_kind_w, list_header_h),
-                divider_rect: Some(RectF::new(cx3 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
-            },
-            ColumnHeaderLayout {
-                column: date_col,
-                rect: RectF::new(
-                    cx3,
-                    list_header_rect.y,
-                    (list_header_rect.right() - row_inset_x - cx3).max(60.0),
-                    list_header_h,
-                ),
-                divider_rect: None,
-            },
-        ];
+        let mut list_columns = Vec::with_capacity(shown.len() + 1);
+        let mut x = main_x + row_inset_x;
+        for (place, column) in std::iter::once(SortColumn::Name).chain(shown.iter().copied()).enumerate() {
+            let is_last = place == shown.len();
+            let width = match place.checked_sub(1) {
+                _ if is_last => (list_header_rect.right() - row_inset_x - x).max(60.0),
+                Some(at) => widths[at],
+                None => col_name_w,
+            };
+            let right = x + width;
+            list_columns.push(ColumnHeaderLayout {
+                column,
+                rect: RectF::new(x, list_header_rect.y, width, list_header_h),
+                divider_rect: (!is_last)
+                    .then_some(RectF::new(right - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
+            });
+            x = right;
+        }
 
         let content_viewport = RectF::new(
             main_x,
@@ -648,8 +916,13 @@ impl FinderLayout {
         let icon_size = (56.0 * content_scale)
             .round()
             .clamp((28.0 * s).round(), (160.0 * s).round());
-        let icon_label_h = (34.0 * s).round();
-        let icon_cell_height = (icon_size + 22.0 * s + icon_label_h).round();
+        let icon_label_h = icon_label_height(model, s);
+        let gap = 22.0 * s * model.config.grid_spacing;
+        let icon_cell_height = if model.config.labels_on_the_right {
+            (icon_size.max(icon_label_h) + gap).round()
+        } else {
+            (icon_size + gap + icon_label_h).round()
+        };
 
         // Overlay vertical scrollbar for List / Icon views (thumb geometry shared with mako-ui drawing)
         let scrollbar_track = RectF::new(
@@ -947,6 +1220,7 @@ impl FinderLayout {
             sidebar_sections,
             toolbar,
             tab_bar_rect,
+            strip,
             tabs: tabs_layout,
             new_tab_btn,
             main_rect,
@@ -957,10 +1231,15 @@ impl FinderLayout {
             path_segments,
             path_bar_truncated,
             status_bar_rect,
+            icon_size_track,
             row_height,
             miller_row_height,
             list_rows: Vec::new(),
             icon_cells: Vec::new(),
+            gallery: None,
+            group_headings: Vec::new(),
+            group_places: Vec::new(),
+            heading_height: 0.0,
             icon_grid_cols: 1,
             icon_size,
             icon_cell_height,
@@ -971,6 +1250,7 @@ impl FinderLayout {
             content_total_width: content_viewport.width,
             scrollbar_track,
             scrollbar_thumb: None,
+            placed_at: (0.0, 0.0, Vec::new()),
             quick_look,
             go_to_folder,
             batch_rename,
@@ -989,14 +1269,19 @@ impl FinderLayout {
         content_scroll_y: f32,
         miller_scroll_x: f32,
     ) {
+        // A list goes by whole pixels: between two of them the stripes are blurred over both while
+        // the letters stay on one, and a row trembles against itself all the way.
+        let (content_scroll_y, miller_scroll_x) = (content_scroll_y.round(), miller_scroll_x.round());
         let s = self.scale;
         let active_tab = model.active_tab();
         let content_viewport = self.content_viewport;
         let (row_height, miller_row_height) = (self.row_height, self.miller_row_height);
         let (icon_size, icon_cell_height) = (self.icon_size, self.icon_cell_height);
         let row_inset_x = (10.0 * s).round();
-        let icon_label_h = (34.0 * s).round();
-        let icon_cell_w = (icon_size + 52.0 * s).round();
+        let icon_label_h = icon_label_height(model, s);
+        let on_the_right = model.config.labels_on_the_right;
+        let beside = if on_the_right { 132.0 * s * model.config.text_scale() } else { 0.0 };
+        let icon_cell_w = (icon_size + 52.0 * s * model.config.grid_spacing + beside).round();
         // The room these had is used again: this runs at every frame of a scroll.
         let mut list_rows = std::mem::take(&mut self.list_rows);
         list_rows.clear();
@@ -1004,6 +1289,12 @@ impl FinderLayout {
         icon_cells.clear();
         let mut miller_columns = std::mem::take(&mut self.miller_columns);
         miller_columns.clear();
+        let mut group_headings = std::mem::take(&mut self.group_headings);
+        group_headings.clear();
+        let mut group_places = std::mem::take(&mut self.group_places);
+        group_places.clear();
+        let heading_h = if active_tab.groups.is_empty() { 0.0 } else { (30.0 * s).round() };
+        self.gallery = None;
         let mut miller_inspector = None;
         let mut icon_grid_cols = 1usize;
         let mut content_total_height = 0.0_f32;
@@ -1011,77 +1302,102 @@ impl FinderLayout {
 
         match model.config.view_mode {
             ViewMode::List => {
-                let total = active_tab.visible_len();
-                content_total_height = (total as f32) * row_height + (12.0 * s).round();
-                let (start, end) = visible_index_range(
-                    total,
-                    content_scroll_y,
-                    content_viewport.height,
-                    row_height,
-                    2,
-                );
-                list_rows.reserve(end.saturating_sub(start));
-                for vis_idx in start..end {
-                    let y = content_viewport.y + (vis_idx as f32) * row_height - content_scroll_y + (2.0 * s).round();
-                    let rect = RectF::new(content_viewport.x, y, content_viewport.width, row_height);
-                    let pill_rect = RectF::new(
-                        content_viewport.x + row_inset_x,
-                        y + 1.0,
-                        (content_viewport.width - row_inset_x * 2.0 - 8.0 * s).max(80.0),
-                        (row_height - 2.0).max(16.0),
-                    );
-                    list_rows.push(ListRowLayout {
-                        visible_idx: vis_idx,
-                        rect,
-                        pill_rect,
-                    });
+                let end = place_groups(active_tab, heading_h, |files| files as f32 * row_height, &mut group_places);
+                content_total_height = end + (12.0 * s).round();
+                let view_h = content_viewport.height;
+                for (group, place) in group_places.iter().enumerate() {
+                    let from = content_viewport.y + place.top - content_scroll_y;
+                    if heading_h > 0.0 && from < content_viewport.bottom() && from + heading_h > content_viewport.y {
+                        let rect = RectF::new(content_viewport.x, from, content_viewport.width, heading_h);
+                        group_headings.push(GroupHeadingLayout { group, rect });
+                    }
+                    let files_top = place.top + heading_h;
+                    let (start, end) = seen_of_group(place.len, content_scroll_y - files_top, view_h, row_height, 2);
+                    list_rows.reserve(end.saturating_sub(start));
+                    for row in start..end {
+                        let y = content_viewport.y + (files_top + (row as f32) * row_height) - content_scroll_y
+                            + (2.0 * s).round();
+                        let rect = RectF::new(content_viewport.x, y, content_viewport.width, row_height);
+                        let pill_rect = RectF::new(
+                            content_viewport.x + row_inset_x,
+                            y + 1.0,
+                            (content_viewport.width - row_inset_x * 2.0 - 8.0 * s).max(80.0),
+                            (row_height - 2.0).max(16.0),
+                        );
+                        list_rows.push(ListRowLayout {
+                            visible_idx: place.start + row,
+                            rect,
+                            pill_rect,
+                        });
+                    }
                 }
             }
             ViewMode::Icons => {
-                let total = active_tab.visible_len();
                 let pad_x = (16.0 * s).round();
                 let pad_y = (12.0 * s).round();
                 let avail_w = (content_viewport.width - pad_x * 2.0 - 8.0 * s).max(icon_cell_w);
                 icon_grid_cols = (avail_w / icon_cell_w).floor().max(1.0) as usize;
-                let total_rows = total.div_ceil(icon_grid_cols);
-                content_total_height = (total_rows as f32) * icon_cell_height + pad_y * 2.0;
+                let cols = icon_grid_cols;
+                let height_of = |files: usize| files.div_ceil(cols) as f32 * icon_cell_height;
+                let end = place_groups(active_tab, heading_h, height_of, &mut group_places);
+                content_total_height = end + pad_y * 2.0;
 
-                let (row_start, row_end) = visible_index_range(
-                    total_rows,
-                    content_scroll_y,
-                    content_viewport.height,
-                    icon_cell_height,
-                    1,
-                );
+                let view_h = content_viewport.height;
                 let cell_spacing_x = avail_w / icon_grid_cols as f32;
                 let icon_sz = icon_size;
-                for r in row_start..row_end {
-                    let cy = content_viewport.y + pad_y + (r as f32) * icon_cell_height - content_scroll_y;
-                    for c in 0..icon_grid_cols {
-                        let vis_idx = r * icon_grid_cols + c;
-                        if vis_idx >= total {
-                            break;
+                for (group, place) in group_places.iter().enumerate() {
+                    let from = content_viewport.y + place.top - content_scroll_y;
+                    if heading_h > 0.0 && from < content_viewport.bottom() && from + heading_h > content_viewport.y {
+                        let rect = RectF::new(content_viewport.x, from, content_viewport.width, heading_h);
+                        group_headings.push(GroupHeadingLayout { group, rect });
+                    }
+                    let files_top = place.top + heading_h;
+                    let rows = place.len.div_ceil(cols);
+                    let (row_start, row_end) =
+                        seen_of_group(rows, content_scroll_y - files_top, view_h, icon_cell_height, 1);
+                    for r in row_start..row_end {
+                        let cy = content_viewport.y + pad_y + (files_top + (r as f32) * icon_cell_height)
+                            - content_scroll_y;
+                        for c in 0..cols {
+                            let in_group = r * cols + c;
+                            if in_group >= place.len {
+                                break;
+                            }
+                            let cx = content_viewport.x + pad_x + (c as f32) * cell_spacing_x;
+                            let cell_rect = RectF::new(cx, cy, cell_spacing_x, icon_cell_height);
+                            let (icon_rect, label_rect) = if on_the_right {
+                                let icon_rect = RectF::new(
+                                    (cx + 10.0 * s).round(),
+                                    (cell_rect.center_y() - icon_sz * 0.5).round(),
+                                    icon_sz,
+                                    icon_sz,
+                                );
+                                let x = icon_rect.right() + (12.0 * s).round();
+                                let y = (cell_rect.center_y() - icon_label_h * 0.5).round();
+                                let width = (cell_rect.right() - 6.0 * s - x).max(24.0);
+                                (icon_rect, RectF::new(x, y, width, icon_label_h))
+                            } else {
+                                let icon_rect = RectF::new(
+                                    (cell_rect.center_x() - icon_sz * 0.5).round(),
+                                    cy + (8.0 * s).round(),
+                                    icon_sz,
+                                    icon_sz,
+                                );
+                                let label_rect = RectF::new(
+                                    cell_rect.x + 6.0 * s,
+                                    icon_rect.bottom() + (6.0 * s).round(),
+                                    (cell_rect.width - 12.0 * s).max(24.0),
+                                    icon_label_h,
+                                );
+                                (icon_rect, label_rect)
+                            };
+                            icon_cells.push(IconCellLayout {
+                                visible_idx: place.start + in_group,
+                                rect: cell_rect,
+                                icon_rect,
+                                label_rect,
+                            });
                         }
-                        let cx = content_viewport.x + pad_x + (c as f32) * cell_spacing_x;
-                        let cell_rect = RectF::new(cx, cy, cell_spacing_x, icon_cell_height);
-                        let icon_rect = RectF::new(
-                            (cell_rect.center_x() - icon_sz * 0.5).round(),
-                            cy + (8.0 * s).round(),
-                            icon_sz,
-                            icon_sz,
-                        );
-                        let label_rect = RectF::new(
-                            cell_rect.x + 6.0 * s,
-                            icon_rect.bottom() + (6.0 * s).round(),
-                            (cell_rect.width - 12.0 * s).max(24.0),
-                            icon_label_h,
-                        );
-                        icon_cells.push(IconCellLayout {
-                            visible_idx: vis_idx,
-                            rect: cell_rect,
-                            icon_rect,
-                            label_rect,
-                        });
                     }
                 }
             }
@@ -1103,7 +1419,7 @@ impl FinderLayout {
                             2,
                         );
                         for i in start..end {
-                            let ry = col_rect.y + 4.0 * s + (i as f32) * col_row_h - col.scroll.offset();
+                            let ry = col_rect.y + 4.0 * s + (i as f32) * col_row_h - col.scroll.offset().round();
                             let r = RectF::new(col_rect.x, ry, col_rect.width, col_row_h);
                             let pill = RectF::new(col_rect.x + 6.0 * s, ry + 1.0, (col_rect.width - 12.0 * s).max(20.0), (col_row_h - 2.0).max(16.0));
                             rows.push(ListRowLayout {
@@ -1187,6 +1503,25 @@ impl FinderLayout {
                 content_total_width = (cols_w + miller_inspector.map_or(0.0, |i| i.rect.width))
                     .max(content_viewport.width);
             }
+            ViewMode::Gallery => {
+                let gallery = GalleryLayout::of(content_viewport, self.content_scale, s);
+                let (strip, cell, files) = (gallery.strip, gallery.cell, active_tab.visible_len());
+                content_total_height = content_viewport.height;
+                content_total_width = gallery.length(files).max(strip.width);
+                // A few of them stand in the middle.
+                let slack = ((strip.width - gallery.length(files)) * 0.5).max(0.0).round();
+                let left = strip.x + slack - miller_scroll_x;
+                let first = ((strip.x - left - gallery.margin()) / cell).floor().max(0.0) as usize;
+                let end = ((strip.right() - left) / cell).ceil().max(0.0) as usize;
+                let gap = (6.0 * s).round();
+                for visible_idx in first..end.min(files) {
+                    let x = left + gallery.place_of(visible_idx);
+                    let rect = RectF::new(x, strip.y + (6.0 * s).round(), cell, cell);
+                    let icon_rect = RectF::new(rect.x + gap, rect.y + gap, cell - gap * 2.0, cell - gap * 2.0);
+                    icon_cells.push(IconCellLayout { visible_idx, rect, icon_rect, label_rect: gallery.name });
+                }
+                self.gallery = Some(gallery);
+            }
         }
 
         self.scrollbar_thumb = if matches!(model.config.view_mode, ViewMode::List | ViewMode::Icons) {
@@ -1202,11 +1537,74 @@ impl FinderLayout {
         };
         self.list_rows = list_rows;
         self.icon_cells = icon_cells;
+        self.group_headings = group_headings;
+        self.group_places = group_places;
+        self.heading_height = heading_h;
         self.icon_grid_cols = icon_grid_cols;
         self.miller_columns = miller_columns;
         self.miller_inspector = miller_inspector;
         self.content_total_height = content_total_height;
         self.content_total_width = content_total_width;
+        self.placed_at.0 = content_scroll_y;
+        self.placed_at.1 = miller_scroll_x;
+        self.placed_at.2.clear();
+        self.placed_at.2.extend(active_tab.miller_columns.iter().map(|col| col.scroll.offset().round()));
+    }
+
+    /// The group a file is in, and its place in it.
+    fn in_group(&self, visible_idx: usize) -> (GroupPlace, usize) {
+        let after = self.group_places.partition_point(|place| place.start <= visible_idx);
+        let first = GroupPlace { start: 0, len: usize::MAX, top: 0.0 };
+        let place = after.checked_sub(1).map_or(first, |at| self.group_places[at]);
+        (place, visible_idx - place.start)
+    }
+
+    /// Where the row of a file begins and ends in the list or among the icons, from the top of
+    /// them all, on screen or not.
+    pub fn span_of(&self, view: ViewMode, visible_idx: usize) -> (f32, f32) {
+        let (place, at) = self.in_group(visible_idx);
+        let (row, height) = match view {
+            ViewMode::Icons => (at / self.icon_grid_cols.max(1), self.icon_cell_height),
+            _ => (at, self.row_height),
+        };
+        let top = place.top + self.heading_height + row as f32 * height;
+        (top, top + height)
+    }
+
+    /// How many files on the one in the row under (or over) this one's is, in the icons. Across
+    /// a heading it is the one in the same column, or the last of a row that is shorter.
+    pub fn icon_row_step(&self, visible_idx: usize, down: bool) -> usize {
+        let cols = self.icon_grid_cols.max(1);
+        let (place, at) = self.in_group(visible_idx);
+        let column = at % cols;
+        if down {
+            if at / cols < (place.len.max(1) - 1) / cols {
+                return cols.min(place.len - 1 - at);
+            }
+            let next = self.group_places.iter().find(|next| next.start > visible_idx);
+            return next.map_or(cols, |next| next.start + column.min(next.len - 1) - visible_idx);
+        }
+        if at >= cols {
+            return cols;
+        }
+        let before = self.group_places.iter().rev().find(|before| before.start + before.len <= place.start);
+        before.filter(|before| before.len > 0).map_or(cols, |before| {
+            let row = (before.len - 1) / cols * cols;
+            visible_idx - (before.start + (row + column).min(before.len - 1))
+        })
+    }
+
+    /// The place of a file in its group, which the stripes of the list go by.
+    pub fn place_in_group(&self, visible_idx: usize) -> usize {
+        self.in_group(visible_idx).1
+    }
+
+    /// Whether the files are already where these offsets put them.
+    pub fn is_placed_at(&self, model: &FinderModel, content_scroll_y: f32, miller_scroll_x: f32) -> bool {
+        let (y, x, columns) = &self.placed_at;
+        *y == content_scroll_y.round()
+            && *x == miller_scroll_x.round()
+            && columns.iter().copied().eq(model.active_tab().miller_columns.iter().map(|col| col.scroll.offset().round()))
     }
 }
 
@@ -1267,6 +1665,7 @@ mod tests {
                 size_bytes: 15_900_000,
                 modified_unix_secs: 1_765_831_740,
                 created_unix_secs: 1_765_831_740,
+                accessed_unix_secs: 0,
                 extension: "mp4".to_string(),
             },
             Vec::new(),
@@ -1413,12 +1812,13 @@ mod tests {
                     size_bytes: 10,
                     modified_unix_secs: 1_700_000_000,
                     created_unix_secs: 1_700_000_000,
+                    accessed_unix_secs: 0,
                     extension: "txt".to_string(),
                 };
                 FileEntry::from_raw(raw, Vec::new())
             })
             .collect();
-        for view_mode in [ViewMode::List, ViewMode::Icons, ViewMode::Columns] {
+        for view_mode in ViewMode::ALL {
             for show_preview_pane in [false, true] {
                 let config = FinderConfig { view_mode, show_preview_pane, ..Default::default() };
                 let place = FinderLocation::Directory(PathBuf::from(r"C:\Files"));

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use finder_core::{FileEntry, FileKind, TagColor, TagStore, compare_natural};
 use shell_core::{DesktopPreferences, DesktopSort};
+pub use shell_ports::DiskKind;
 use shell_ports::FsEntryRaw;
 
 /// Which item: its path, as Windows compares paths (letter case aside).
@@ -17,28 +18,13 @@ impl ItemKey {
     }
 }
 
-/// What kind of disk an item is, for the choices of what the desktop shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiskKind {
-    Hard,
-    External,
-    Optical,
-    Server,
-}
-
-impl DiskKind {
-    pub fn is_shown(self, prefs: &DesktopPreferences) -> bool {
-        match self {
-            Self::Hard => prefs.show_hard_disks,
-            Self::External => prefs.show_external_disks,
-            Self::Optical => prefs.show_optical_disks,
-            Self::Server => prefs.show_servers,
-        }
-    }
-
-    /// Whether it can be ejected.
-    pub const fn ejects(self) -> bool {
-        matches!(self, Self::External | Self::Optical)
+/// Whether disks of this kind are on the desktop, by the user's choice.
+pub fn is_disk_shown(kind: DiskKind, prefs: &DesktopPreferences) -> bool {
+    match kind {
+        DiskKind::Hard => prefs.show_hard_disks,
+        DiskKind::External => prefs.show_external_disks,
+        DiskKind::Optical => prefs.show_optical_disks,
+        DiskKind::Server => prefs.show_servers,
     }
 }
 
@@ -179,6 +165,7 @@ pub(crate) mod testing {
             size_bytes: if dir { 0 } else { name.len() as u64 * 1000 },
             modified_unix_secs: modified,
             created_unix_secs: modified,
+            accessed_unix_secs: 0,
             extension,
         };
         DesktopItem::from_raw(
@@ -193,7 +180,7 @@ pub(crate) mod testing {
 
     pub fn disk(name: &str, kind: DiskKind) -> DesktopItem {
         let mut entry = item(name, true, 0).entry;
-        entry.kind = FileKind::Drive;
+        entry.kind = FileKind::Drive(kind);
         entry.path = PathBuf::from(format!(r"{}:\", name.chars().next().unwrap()));
         DesktopItem::from_disk(entry, kind)
     }
@@ -248,6 +235,7 @@ mod tests {
                     size_bytes: 0,
                     modified_unix_secs: 1,
                     created_unix_secs: 1,
+                    accessed_unix_secs: 0,
                     extension: "txt".into(),
                 },
                 label: name.into(),

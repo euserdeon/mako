@@ -2244,6 +2244,7 @@ impl AppWindowHandler for ActivityApp {
                 window.request_close();
                 return;
             }
+            AppWindowEvent::DisksChanged | AppWindowEvent::FilesOver(_) => {}
             AppWindowEvent::WallpaperChanged => {
                 if let Some(ref capture) = self.menu_capture {
                     refresh_menu_capture_wallpaper(capture);

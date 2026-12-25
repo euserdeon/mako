@@ -23,6 +23,10 @@ pub enum UndoAction {
     CreateFolder { path: PathBuf },
     /// In-place duplication recorded as `(source_path, created_copy_path)` pairs.
     Duplicate { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Copies made in another folder, recorded as `Duplicate` is.
+    Copy { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Files that went to the Recycle Bin, by where they were.
+    Trash { paths: Vec<PathBuf> },
 }
 
 impl UndoAction {
@@ -34,6 +38,8 @@ impl UndoAction {
             Self::Move { .. } => t.undo_move,
             Self::CreateFolder { .. } => t.undo_create_folder,
             Self::Duplicate { .. } => t.undo_duplicate,
+            Self::Copy { .. } => t.undo_copy,
+            Self::Trash { .. } => t.undo_trash,
         }
     }
 
@@ -45,6 +51,8 @@ impl UndoAction {
             Self::Move { .. } => t.redo_move,
             Self::CreateFolder { .. } => t.redo_create_folder,
             Self::Duplicate { .. } => t.redo_duplicate,
+            Self::Copy { .. } => t.redo_copy,
+            Self::Trash { .. } => t.redo_trash,
         }
     }
 }
@@ -204,7 +212,7 @@ impl BatchRenameState {
         }
         let items: Vec<(PathBuf, String, bool)> = entries
             .iter()
-            .filter(|e| e.kind != crate::model::FileKind::Drive)
+            .filter(|e| !e.kind.is_drive())
             .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
             .collect();
         if items.len() < 2 {
@@ -441,6 +449,7 @@ mod tests {
                 size_bytes: 128,
                 modified_unix_secs: 0,
                 created_unix_secs: 0,
+                accessed_unix_secs: 0,
                 extension: ext,
             },
             Vec::new(),

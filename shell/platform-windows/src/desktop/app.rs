@@ -713,11 +713,7 @@ impl App {
                 Effect::Undo => self.files.undo(false),
                 Effect::Redo => self.files.undo(true),
                 Effect::QuickLook(paths) => quick_look::show(&paths),
-                Effect::GetInfo(paths) => {
-                    for path in paths.iter().take(10) {
-                        shell_open::show_properties(path);
-                    }
-                }
+                Effect::GetInfo(paths) => crate::file_info::show(&paths, false, None),
                 Effect::Eject(roots) => self.files.eject(roots),
                 Effect::Refresh => {
                     self.scene.forget_asked();
@@ -918,7 +914,7 @@ impl App {
                 self.menu_at = Some((display, at));
             }
             MenuAction::GetInfo if files.is_empty() && self.ui.chosen.is_empty() => {
-                shell_open::show_properties(&self.files.folder);
+                crate::file_info::show(std::slice::from_ref(&self.files.folder), false, None);
             }
             MenuAction::OpenWith(which) => {
                 let Some(name) = ready.programs.get(*which).cloned() else {
@@ -1269,7 +1265,7 @@ fn follow_parent(pid: u32) {
 pub fn run_desktop_app() -> Result<(), PortError> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     enable_per_monitor_v2();
-    if shell_open::run_helper(&args) || quick_look::run(&args) {
+    if crate::transfer::run(&args) || shell_open::run_helper(&args) || quick_look::run(&args) {
         return Ok(());
     }
     let options = Options::read(&args);

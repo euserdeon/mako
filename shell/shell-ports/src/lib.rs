@@ -4,7 +4,7 @@
 pub mod finder;
 
 pub use finder::{
-    ClipboardFiles, DriveVolume, FallbackGlyph, FileIconPort, FilesystemPort, FontFaceSlot,
+    ClipboardFiles, DiskKind, DiskState, DriveVolume, FallbackGlyph, FileIconPort, FilesystemPort, FontFaceSlot,
     FontSourcePort, FsEntryRaw, GlyphFallback, KnownFolderKind, LoadFontFace, MakesFallback,
     SystemFonts,
 };

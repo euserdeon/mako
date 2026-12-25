@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
@@ -59,6 +60,8 @@ pub(crate) struct Step {
     pub phase: Phase,
     pub data: Option<IDataObject>,
     pub offer: Rc<Offer>,
+    /// Where in the window's client area, in pixels.
+    pub at: (i32, i32),
     /// What the source allows; the window leaves here what letting go would do.
     pub effect: DROPEFFECT,
 }
@@ -114,9 +117,12 @@ impl Target {
     }
 
     /// Has the window take a step, and gives what letting go would do.
-    fn ask(&self, phase: Phase) -> DROPEFFECT {
+    fn ask(&self, phase: Phase, at: POINTL) -> DROPEFFECT {
         let Over { data, offer, allowed } = OVER.with_borrow(Clone::clone);
-        answer_step(Step { phase, data, offer, effect: allowed });
+        let mut client = point(at);
+        // SAFETY: Maps a screen point into this thread's own window.
+        let _ = unsafe { ScreenToClient(self.hwnd(), &mut client) };
+        answer_step(Step { phase, data, offer, at: (client.x, client.y), effect: allowed });
         // SAFETY: This thread's own window; the message has no pointers in it.
         let taken = unsafe { SendMessageW(self.hwnd(), DRAGGED_OVER, Some(WPARAM(0)), Some(LPARAM(0))) };
         // Not taken: the window was in the middle of something else.
@@ -136,7 +142,7 @@ impl IDropTarget_Impl for Target_Impl {
             // SAFETY: OLE hands a valid in-out pointer.
             allowed: unsafe { *effect },
         });
-        let does = self.ask(Phase::Enter);
+        let does = self.ask(Phase::Enter, *at);
         // SAFETY: As above; the helper reads the point during the call.
         unsafe {
             *effect = does;
@@ -148,7 +154,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> WinResult<()> {
-        let does = self.ask(Phase::Over);
+        let does = self.ask(Phase::Over, *at);
         // SAFETY: OLE hands a valid in-out pointer.
         unsafe {
             *effect = does;
@@ -160,7 +166,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> WinResult<()> {
-        self.ask(Phase::Leave);
+        self.ask(Phase::Leave, POINTL::default());
         OVER.set(Over::default());
         if let Some(picture) = picture() {
             // SAFETY: Balances the helper's `DragEnter`.
@@ -176,7 +182,7 @@ impl IDropTarget_Impl for Target_Impl {
             let _ = unsafe { picture.Drop(data, &point(*at), *effect) };
         }
         OVER.with_borrow_mut(|over| over.data = data.cloned());
-        let does = self.ask(Phase::Drop);
+        let does = self.ask(Phase::Drop, *at);
         OVER.set(Over::default());
         // SAFETY: OLE hands a valid in-out pointer.
         unsafe { *effect = does };

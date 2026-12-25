@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use shell_core::i18n::{fill, finder_strings};
+use shell_core::i18n::finder_strings;
 use shell_core::IconBitmap;
 use shell_ports::{
     ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw, KnownFolderKind,
@@ -19,7 +19,7 @@ use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows::UI::Color as WinRtColor;
 use windows::Win32::Foundation::{
-    CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, MAX_PATH, RPC_E_CHANGED_MODE, SIZE,
+    CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, RPC_E_CHANGED_MODE, SIZE,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -38,7 +38,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING,
+    OPEN_EXISTING,
     ReadDirectoryChangesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
@@ -56,7 +56,7 @@ use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     DROPFILES, DragQueryFileW, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOLDERID_Desktop,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, FOLDERID_Desktop,
     FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
     FOLDERID_SkyDrive, FOLDERID_Videos, HDROP, IShellItemImageFactory, KF_FLAG_DEFAULT,
     SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW,
@@ -94,9 +94,6 @@ const CF_HDROP_FORMAT: u32 = 15;
 const CF_UNICODETEXT_FORMAT: u32 = 13;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
-const DRIVE_REMOVABLE_TYPE: u32 = 2;
-const DRIVE_REMOTE_TYPE: u32 = 4;
-const DRIVE_CDROM_TYPE: u32 = 5;
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
 /// Returns the host system's current local UTC offset in seconds (including DST if active).
@@ -307,6 +304,7 @@ impl Win32Filesystem {
                         size_bytes,
                         modified_unix_secs: filetime_to_unix_secs(data.ftLastWriteTime),
                         created_unix_secs: filetime_to_unix_secs(data.ftCreationTime),
+                        accessed_unix_secs: filetime_to_unix_secs(data.ftLastAccessTime),
                         extension,
                     });
                     if batch.len() >= batch_cap {
@@ -363,6 +361,10 @@ impl Win32Filesystem {
         if sources.is_empty() {
             return Ok(());
         }
+        // Whatever asks for it: a whole disk is never deleted or moved.
+        if matches!(func, FO_DELETE | FO_MOVE) && sources.iter().any(|path| path.parent().is_none()) {
+            return Err(PortError::Unsupported("deleting or moving a disk"));
+        }
         // Double-NUL-terminated UTF-16 list of source paths.
         let mut from_wide: Vec<u16> = Vec::new();
         for p in sources {
@@ -408,96 +410,7 @@ impl FilesystemPort for Win32Filesystem {
     }
 
     fn list_drives(&self) -> Result<Vec<DriveVolume>, PortError> {
-        let mut buf = [0u16; 512];
-        // SAFETY: Queries NUL-separated logical drive roots into `buf`.
-        let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut drives = Vec::new();
-        let mut start = 0usize;
-        while start < len.min(buf.len()) {
-            let end = buf[start..len.min(buf.len())]
-                .iter()
-                .position(|&c| c == 0)
-                .map_or(len, |off| start + off);
-            if end == start {
-                break;
-            }
-            let root_slice = &buf[start..=end];
-            let root_str = String::from_utf16_lossy(&buf[start..end]);
-            start = end + 1;
-
-            // SAFETY: `root_slice` is NUL-terminated UTF-16.
-            let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_slice.as_ptr())) };
-            if drive_type <= 1 {
-                continue;
-            }
-
-            // Never call blocking `GetVolumeInformationW` / `GetDiskFreeSpaceExW` on network or
-            // optical drives: disconnected SMB shares can stall for 20+ seconds waiting on TCP timeout!
-            let is_network = drive_type == DRIVE_REMOTE_TYPE;
-            let is_optical = drive_type == DRIVE_CDROM_TYPE;
-
-            let mut label = String::new();
-            let mut free_avail: u64 = 0;
-            let mut total_bytes: u64 = 0;
-            let mut total_free: u64 = 0;
-
-            if !is_network && !is_optical {
-                let mut vol_name = [0u16; MAX_PATH as usize];
-                // SAFETY: Fast local-volume label query.
-                let vol_ok = unsafe {
-                    GetVolumeInformationW(
-                        PCWSTR(root_slice.as_ptr()),
-                        Some(&mut vol_name),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                }
-                .is_ok();
-                if vol_ok {
-                    label = wide_slice_to_string(&vol_name);
-                }
-                // SAFETY: Fast local-volume free space query.
-                let _ = unsafe {
-                    GetDiskFreeSpaceExW(
-                        PCWSTR(root_slice.as_ptr()),
-                        Some(&mut free_avail),
-                        Some(&mut total_bytes),
-                        Some(&mut total_free),
-                    )
-                };
-            }
-
-            let letter = root_str.trim_end_matches('\\');
-            let display_name = if !label.is_empty() {
-                format!("{label} ({letter})")
-            } else if drive_type == DRIVE_REMOVABLE_TYPE {
-                fill(finder_strings().removable_disk, &[&letter])
-            } else if is_network {
-                fill(finder_strings().network_drive, &[&letter])
-            } else if is_optical {
-                fill(finder_strings().optical_drive, &[&letter])
-            } else {
-                fill(finder_strings().local_disk, &[&letter])
-            };
-
-            drives.push(DriveVolume {
-                root_path: PathBuf::from(&root_str),
-                label,
-                display_name,
-                total_bytes,
-                free_bytes: free_avail,
-                is_removable: drive_type == DRIVE_REMOVABLE_TYPE,
-                is_network,
-            });
-        }
-
-        Ok(drives)
+        Ok(crate::disks::volumes())
     }
 
     fn disk_free_bytes(&self, path: &Path) -> Option<u64> {
@@ -716,7 +629,9 @@ impl FilesystemPort for Win32Filesystem {
     }
 
     fn trash_items(&self, paths: &[PathBuf]) -> Result<(), PortError> {
-        let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        // A pen drive and a server have no bin: Windows asks before it deletes there for good.
+        let flags =
+            (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT).0 as u16;
         Self::sh_file_op(FO_DELETE, paths, None, flags)
     }
 
@@ -1703,5 +1618,28 @@ mod picture_tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(without[0], 0xFFFF_0000);
         assert_eq!(without[without.len() - 1], 0xFF00_00FF);
+    }
+
+    /// How long a search of every disk of this PC takes. It only reads, and says no name.
+    #[test]
+    #[ignore = "reads all the disks of this PC"]
+    fn a_search_of_all_the_disks() {
+        let disks = Win32Filesystem.list_drives().unwrap();
+        let roots = disks.into_iter().filter(|disk| disk.kind == shell_ports::DiskKind::Hard);
+        let roots: Vec<PathBuf> = roots.map(|disk| disk.root_path).collect();
+        let (started, folders) = (std::time::Instant::now(), std::sync::atomic::AtomicU32::new(0));
+        let mut first = None;
+        let terms = finder_core::SearchTerms::new("zzqx", Default::default(), 0, 0);
+        terms.look_in(
+            roots,
+            &[],
+            |folder| {
+                folders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Win32Filesystem.list_dir(folder, false).unwrap_or_default()
+            },
+            || started.elapsed().as_secs() >= 50,
+            |_| first = first.or(Some(started.elapsed())),
+        );
+        eprintln!("{} folders in {:?}", folders.into_inner(), started.elapsed());
     }
 }

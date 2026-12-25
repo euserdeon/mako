@@ -1,14 +1,16 @@
 //! Region-clipped macOS Tahoe Finder compositor (`FinderRenderer`).
 
+use std::fmt::Write as _;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use finder_core::{
     BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
-    FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind,
+    FileEntry, FinderLocation, FinderModel, LocalDateTime, QuickLookContent, SidebarIconKind,
     SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
     format_macos_date, format_status_bar,
 };
-use finder_ui::{DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind};
+use finder_ui::{DirtyRegion, FinderController, FinderFocus, FinderHitTarget, InspectorActionKind, StripDeed};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::pill_overlap;
@@ -36,6 +38,21 @@ use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
 use crate::quick_look::{draw_media_preview, draw_text_preview};
 use crate::text::{FontFace, TextEngine};
+
+/// What *Show Item Info* says of a file: how many items a folder has, how large a file is.
+fn item_info(model: &FinderModel, entry: &FileEntry) -> String {
+    if let Some(free) = entry.drive_free_bytes {
+        return fill(finder_strings().available_space, &[&format_bytes_short(free)]);
+    }
+    if !entry.is_dir {
+        return format_file_size(entry.size_bytes, false);
+    }
+    match model.measured.get(&entry.path).map(|folder| folder.items) {
+        Some(1) => finder_strings().one_item.to_string(),
+        Some(items) => fill(finder_strings().items, &[&items]),
+        None => String::new(),
+    }
+}
 
 /// Read-only external data passed into `FinderRenderer::render` on each paint.
 pub struct FinderRenderContext<'a> {
@@ -218,6 +235,7 @@ impl FinderRenderer {
             }
             if let Some(ref drag) = model.drag
                 && drag.active
+                && !drag.from_outside
             {
                 self.render_drag_ghost(&mut canvas, drag, s, theme);
             }
@@ -225,6 +243,17 @@ impl FinderRenderer {
             return present_rects;
         }
 
+        // With no sidebar the window's buttons are the toolbar's.
+        let effective_dirty = if layout.sidebar_rect.width <= 0.0
+            && (effective_dirty.contains(DirtyRegion::SIDEBAR)
+                || effective_dirty.contains(DirtyRegion::TRAFFIC_LIGHTS))
+        {
+            effective_dirty
+                .without(DirtyRegion::SIDEBAR.union(DirtyRegion::TRAFFIC_LIGHTS))
+                .union(DirtyRegion::TOOLBAR)
+        } else {
+            effective_dirty
+        };
         if effective_dirty.contains(DirtyRegion::SIDEBAR) {
             let r = layout.sidebar_rect;
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
@@ -282,9 +311,11 @@ impl FinderRenderer {
         }
 
         if effective_dirty.contains(DirtyRegion::TOOLBAR) {
-            let top_h = layout
-                .tab_bar_rect
-                .map_or(layout.toolbar.rect.bottom(), |t| t.bottom() + 2.0 * s);
+            let top_h = match (&layout.strip, layout.tab_bar_rect) {
+                (Some(strip), _) => strip.rect.bottom(),
+                (None, Some(tabs)) => tabs.bottom() + 2.0 * s,
+                (None, None) => layout.toolbar.rect.bottom(),
+            };
             let r = RectF::new(layout.toolbar.rect.x, 0.0, layout.toolbar.rect.width, top_h);
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
@@ -295,7 +326,10 @@ impl FinderRenderer {
 
         if effective_dirty.contains(DirtyRegion::CONTENT) {
             let r = layout.main_rect;
-            let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            let mut clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            if let Some(part) = ctrl.content_part() {
+                clip = clip.intersect(ClipRect::from_rect_f(part));
+            }
             let mut sub = canvas.with_clip(clip);
             sub.fill_rect(r, theme.content_bg);
             self.render_content(&mut sub, ctx);
@@ -324,6 +358,26 @@ impl FinderRenderer {
         present_rects
     }
 
+    fn draw_window_buttons(&mut self, canvas: &mut Canvas<'_>, ctrl: &FinderController) {
+        let clip = ChromeClipRect {
+            x0: canvas.clip.x0,
+            y0: canvas.clip.y0,
+            x1: canvas.clip.x1,
+            y1: canvas.clip.y1,
+        };
+        render_traffic_lights_animated(
+            canvas.pixels,
+            canvas.width,
+            canvas.height,
+            clip,
+            &ctrl.layout.traffic_lights,
+            &ctrl.chrome,
+            &ctrl.chrome_anim.snapshot(),
+            &ctrl.model.theme.traffic_lights,
+            &mut self.traffic_cache,
+        );
+    }
+
     fn render_sidebar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
         let ctrl = ctx.controller;
         let layout = &ctrl.layout;
@@ -331,6 +385,9 @@ impl FinderRenderer {
         let theme = &model.theme;
         let tokens = Self::tokens_for(model);
         let s = layout.scale;
+        if layout.sidebar_rect.width <= 0.0 {
+            return;
+        }
 
         draw_sidebar(
             canvas,
@@ -340,25 +397,7 @@ impl FinderRenderer {
             ctx.glass_backdrop.then_some(model.backdrop_luma),
         );
 
-        // Standardized macOS Traffic Lights rendered directly by `mako-chrome`
-        let clip = ChromeClipRect {
-            x0: canvas.clip.x0,
-            y0: canvas.clip.y0,
-            x1: canvas.clip.x1,
-            y1: canvas.clip.y1,
-        };
-        let anim_snap = ctrl.chrome_anim.snapshot();
-        render_traffic_lights_animated(
-            canvas.pixels,
-            canvas.width,
-            canvas.height,
-            clip,
-            &layout.traffic_lights,
-            &ctrl.chrome,
-            &anim_snap,
-            &theme.traffic_lights,
-            &mut self.traffic_cache,
-        );
+        self.draw_window_buttons(canvas, ctrl);
 
         // Scrollable Sidebar Sections with Golden Gate gliding selection & hover pills
         let active_loc = &model.active_tab().location;
@@ -386,7 +425,15 @@ impl FinderRenderer {
                 hover: theme.sidebar_item_hover_bg,
                 radius: row_radius,
             };
-            pills.draw(&mut sb_canvas, model_rect, &motion, selection_y);
+            // The mark of the folder on show goes with its section as that folds.
+            let is_on_show = |sec: &&finder_ui::layout::SidebarSectionLayout| {
+                let items = model.sidebar_sections.get(sec.section_idx).map(|section| &section.items);
+                items.is_some_and(|items| items.iter().any(|item| item.location == *active_loc))
+            };
+            let seen = layout.sidebar_sections.iter().find(is_on_show).and_then(|sec| sec.seen);
+            let mut pill_canvas =
+                sb_canvas.with_clip(ClipRect::from_rect_f(seen.unwrap_or(layout.sidebar_scroll_viewport)));
+            pills.draw(&mut pill_canvas, model_rect, &motion, selection_y);
         }
 
         let header_px = (11.0 * s).round();
@@ -409,8 +456,19 @@ impl FinderRenderer {
                     header_px,
                     theme.sidebar_section_text,
                 );
+                // The arrow is there when it says something: under the pointer, or folded.
+                let is_folded = model.section_open(section.key) < 0.5;
+                if is_folded || ctrl.hovered == FinderHitTarget::SidebarSection(sec_layout.section_idx) {
+                    let kind = if is_folded { ToolbarIconKind::ChevronRight } else { ToolbarIconKind::ChevronDown };
+                    let (side, row) = ((18.0 * s).round(), sec_layout.title_rect);
+                    let place = RectF::new(sec_layout.title_row.right() - side, row.y, side, row.height);
+                    let size = (10.0 * s).round() as u32;
+                    self.draw_toolbar_icon(&mut sb_canvas, kind, place, size, theme.sidebar_section_text);
+                }
             }
 
+            let seen = sec_layout.seen.unwrap_or(layout.sidebar_scroll_viewport);
+            let mut sb_canvas = sb_canvas.with_clip(ClipRect::from_rect_f(seen));
             for item_layout in &sec_layout.items {
                 if item_layout.rect.bottom() < layout.sidebar_scroll_viewport.y
                     || item_layout.rect.y > layout.sidebar_scroll_viewport.bottom()
@@ -476,12 +534,13 @@ impl FinderRenderer {
                     Some(DriveConnectionState::Connecting | DriveConnectionState::Failed(_))
                 );
                 let right_badge_pad = if has_status_dot { 20.0 * s } else { 8.0 * s };
+                let eject_w = item_layout.eject.map_or(0.0, |eject| item_layout.rect.right() - eject.x);
 
                 let text_x = item_layout.rect.x + (36.0 * s).round();
                 let text_rect = RectF::new(
                     text_x,
                     item_layout.rect.y,
-                    (item_layout.rect.right() - text_x - right_badge_pad).max(20.0),
+                    (item_layout.rect.right() - text_x - right_badge_pad - eject_w).max(20.0),
                     item_layout.rect.height,
                 );
                 self.text.draw_text_in_rect(
@@ -493,8 +552,28 @@ impl FinderRenderer {
                     row_color,
                 );
 
+                if let Some(eject) = item_layout.eject {
+                    let hit = FinderHitTarget::SidebarEject {
+                        section_idx: item_layout.section_idx,
+                        item_idx: item_layout.item_idx,
+                    };
+                    let root = item.location.as_dir_path();
+                    let leaving = root.is_some_and(|root| model.ejecting.iter().any(|disk| disk == root));
+                    let (over, held) = (ctrl.hovered == hit, ctrl.pressed == hit);
+                    if over && !leaving {
+                        let fill = with_alpha(tokens.primary, if held { 0.18 } else { 0.10 });
+                        sb_canvas.fill_rounded_rect(eject, eject.height * 0.5, fill);
+                    }
+                    let strength = if leaving { 0.3 } else if over { 1.0 } else { 0.62 };
+                    let mask = self.icons.sidebar_mask(SidebarIconKind::Eject, (12.0 * s).round() as u32);
+                    let side = mask.len().isqrt();
+                    let x = (eject.x + (eject.width - side as f32) * 0.5).round() as i32;
+                    let y = (eject.y + (eject.height - side as f32) * 0.5).round() as i32;
+                    sb_canvas.blit_alpha_mask(mask, side, side, x, y, with_alpha(row_color, strength));
+                }
+
                 if let Some(state) = drive_state {
-                    let dot_x = item_layout.rect.right() - (11.0 * s).round();
+                    let dot_x = item_layout.rect.right() - eject_w - (11.0 * s).round();
                     let dot_y = item_layout.rect.center_y();
                     match state {
                         DriveConnectionState::Connecting => {
@@ -537,6 +616,9 @@ impl FinderRenderer {
         let s = layout.scale;
         let tb = &layout.toolbar;
         let tab = model.active_tab();
+        if layout.sidebar_rect.width <= 0.0 {
+            self.draw_window_buttons(canvas, ctrl);
+        }
 
         // 1. Back / Forward Golden Gate Liquid Glass Pill Capsule (shared with Settings & Calendar)
         let nav_state = NavState {
@@ -585,7 +667,7 @@ impl FinderRenderer {
             tokens.primary,
         );
 
-        // 3. View switcher (Icons | List | Columns): the toolbar's segmented control.
+        // 3. View switcher (Icons | List | Columns | Gallery): the toolbar's segmented control.
         let segment = |rect: RectF, icon: ToolbarIconKind, hit: FinderHitTarget, focus: FinderFocus| {
             ToolbarSegment {
                 rect,
@@ -614,11 +696,18 @@ impl FinderRenderer {
                 FinderHitTarget::ToolbarViewColumns,
                 FinderFocus::ToolbarViewColumns,
             ),
+            segment(
+                tb.view_gallery_btn,
+                ToolbarIconKind::ViewGallery,
+                FinderHitTarget::ToolbarViewGallery,
+                FinderFocus::ToolbarViewGallery,
+            ),
         ];
         let selected_view = match model.config.view_mode {
             ViewMode::Icons => 0,
             ViewMode::List => 1,
             ViewMode::Columns => 2,
+            ViewMode::Gallery => 3,
         };
         draw_toolbar_segmented(
             canvas,
@@ -786,6 +875,46 @@ impl FinderRenderer {
                 );
             }
         }
+
+        if let Some(strip) = &layout.strip {
+            let size = (13.0 * s).round();
+            if strip.title_rect.width > 0.0 {
+                let (title, rect) = (&strip.title, strip.title_rect);
+                self.text.draw_text_in_rect(canvas, title, rect, FontFace::Semibold, size, theme.text_primary);
+            }
+            for button in &strip.buttons {
+                let target = FinderHitTarget::StripButton(button.deed);
+                let hovered = ctrl.hovered == target;
+                draw_button(
+                    canvas,
+                    &mut self.text,
+                    button.rect,
+                    &button.label,
+                    if button.chosen { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                    ButtonLook {
+                        hovered,
+                        pressed: ctrl.pressed == target && hovered,
+                        focused: false,
+                        disabled: button.deed == StripDeed::EmptyTrash && model.active_tab().visible_len() == 0,
+                    },
+                    model.appearance.glass,
+                    &Self::tokens_for(model),
+                    s,
+                );
+            }
+        }
+    }
+
+    /// What is said where there is nothing.
+    fn nothing_here(model: &FinderModel) -> &'static str {
+        let (tab, t) = (model.active_tab(), finder_strings());
+        if matches!(tab.location, FinderLocation::Search { .. }) || !tab.search_query.is_empty() {
+            t.no_matches
+        } else if tab.location == FinderLocation::Trash {
+            t.trash_is_empty
+        } else {
+            t.empty_folder
+        }
     }
 
     fn render_content(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -796,10 +925,18 @@ impl FinderRenderer {
             ViewMode::List => self.render_list_view(canvas, ctx),
             ViewMode::Icons => self.render_icon_view(canvas, ctx),
             ViewMode::Columns => self.render_miller_view(canvas, ctx),
+            ViewMode::Gallery => self.render_gallery_view(canvas, ctx),
         }
 
         if ctrl.layout.preview_inspector.is_some() {
             self.render_preview_inspector(canvas, ctx);
+        }
+
+        // What is dragged goes to the folder on show.
+        if matches!(model.drag.as_ref().and_then(|drag| drag.drop_target.as_ref()), Some(DropTarget::Here { .. })) {
+            let (s, ring) = (ctrl.layout.scale, model.theme.drop_target_ring);
+            let around = inset(ctrl.layout.content_viewport, 3.0 * s);
+            canvas.stroke_rounded_rect_specular(around, 9.0 * s, ring, ring);
         }
 
         // Rubber-band marquee selection rectangle
@@ -825,25 +962,11 @@ impl FinderRenderer {
 
         // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified` / `Date Added`)
         let (active_sort_col, active_sort_order) = model.active_sort();
-        let date_col = if active_sort_col == SortColumn::DateAdded {
-            SortColumn::DateAdded
-        } else {
-            SortColumn::Modified
-        };
-        let date_label = if date_col == SortColumn::DateAdded {
-            finder_strings().date_added
-        } else {
-            finder_strings().date_modified
-        };
         let hdr_font = (11.5 * s).round();
-        let headers = [
-            (SortColumn::Name, finder_strings().name, false),
-            (SortColumn::Size, finder_strings().size, true),
-            (SortColumn::Kind, finder_strings().kind, false),
-            (date_col, date_label, false),
-        ];
-        for (idx, (col, label, right_align)) in headers.iter().enumerate() {
-            let col_l = &layout.list_columns[idx];
+        for (idx, col_l) in layout.list_columns.iter().enumerate() {
+            let col = &col_l.column;
+            let label = col.label();
+            let right_align = *col == SortColumn::Size;
             let pad = (8.0 * s).round();
             let is_sorted = active_sort_col == *col;
             let chev_pad = if is_sorted { 14.0 * s } else { 0.0 };
@@ -858,7 +981,7 @@ impl FinderRenderer {
             } else {
                 theme.header_text
             };
-            if *right_align {
+            if right_align {
                 self.text
                     .draw_text_right(canvas, label, text_r, FontFace::Semibold, hdr_font, txt_col);
             } else {
@@ -880,7 +1003,7 @@ impl FinderRenderer {
                 self.draw_toolbar_icon(canvas, chev, chev_rect, (10.0 * s).round() as u32, theme.header_text);
             }
             // Subtle vertical column divider tick
-            if idx < 3 {
+            if idx + 1 < layout.list_columns.len() {
                 canvas.fill_rect(
                     RectF::new(
                         col_l.rect.right(),
@@ -909,11 +1032,7 @@ impl FinderRenderer {
             return;
         }
         if tab.visible_len() == 0 {
-            let msg = if matches!(tab.location, FinderLocation::Search { .. }) || !tab.search_query.is_empty() {
-                finder_strings().no_matches
-            } else {
-                finder_strings().empty_folder
-            };
+            let msg = Self::nothing_here(model);
             self.text.draw_text_centered(
                 &mut vp,
                 msg,
@@ -926,12 +1045,13 @@ impl FinderRenderer {
         }
 
         let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
-        let font_px = (12.5 * s * zoom.clamp(0.85, 1.35)).round();
+        let font_px = (12.5 * s * zoom.clamp(0.85, 1.35) * model.config.text_scale()).round();
         let icon_sz = (18.0 * layout.content_scale)
             .round()
             .clamp((14.0 * s).round(), (layout.row_height - 6.0 * s).max(14.0)) as u32;
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 
+        self.draw_group_headings(&mut vp, ctrl);
         for row_l in &layout.list_rows {
             let Some(entry) = tab.visible_entry(row_l.visible_idx) else {
                 continue;
@@ -959,7 +1079,7 @@ impl FinderRenderer {
                     theme.row_selected_unfocused_bg
                 };
                 vp.fill_rounded_rect(row_l.pill_rect, 6.0 * s, sel_bg);
-            } else if row_l.visible_idx % 2 == 1 {
+            } else if layout.place_in_group(row_l.visible_idx) % 2 == 1 {
                 vp.fill_rounded_rect(row_l.pill_rect, 6.0 * s, theme.row_alt_bg);
             } else if is_hovered {
                 vp.fill_rounded_rect(row_l.pill_rect, 6.0 * s, theme.row_hover_bg);
@@ -1030,49 +1150,35 @@ impl FinderRenderer {
                 }
             }
 
-            // Column 1: Size (right-aligned)
-            let col1 = layout.list_columns[1].rect;
-            let size_str = if let Some(total) = entry.drive_total_bytes {
-                format_bytes_short(total)
-            } else {
-                format_file_size(entry.size_bytes, entry.is_dir)
-            };
-            self.text.draw_text_right(
-                &mut vp,
-                &size_str,
-                RectF::new(col1.x + 6.0 * s, row_l.pill_rect.y, (col1.width - 14.0 * s).max(16.0), row_l.pill_rect.height),
-                FontFace::Regular,
-                font_px,
-                secondary_txt,
-            );
-
-            // Column 2: Kind
-            let col2 = layout.list_columns[2].rect;
-            self.text.draw_text_in_rect(
-                &mut vp,
-                &entry.kind_label,
-                RectF::new(col2.x + 8.0 * s, row_l.pill_rect.y, (col2.width - 14.0 * s).max(16.0), row_l.pill_rect.height),
-                FontFace::Regular,
-                font_px,
-                secondary_txt,
-            );
-
-            // Column 3: Date Modified or Date Added
-            let col3 = layout.list_columns[3].rect;
-            let ts = if date_col == SortColumn::DateAdded && entry.created_unix_secs > 0 {
-                entry.created_unix_secs
-            } else {
-                entry.modified_unix_secs
-            };
-            let date_str = format_macos_date(ts, model.utc_offset_secs, ctx.now_local);
-            self.text.draw_text_in_rect(
-                &mut vp,
-                &date_str,
-                RectF::new(col3.x + 8.0 * s, row_l.pill_rect.y, (col3.width - 16.0 * s).max(20.0), row_l.pill_rect.height),
-                FontFace::Regular,
-                font_px,
-                secondary_txt,
-            );
+            for column in &layout.list_columns[1..] {
+                let (cell, pill) = (column.rect, row_l.pill_rect);
+                let of = |left: f32, taken: f32, least: f32| {
+                    RectF::new(cell.x + left * s, pill.y, (cell.width - taken * s).max(least), pill.height)
+                };
+                if column.column == SortColumn::Size {
+                    let measured = model.measured.get(&entry.path).filter(|_| model.config.calculate_all_sizes);
+                    let size = match (entry.drive_total_bytes, measured) {
+                        (Some(total), _) => format_bytes_short(total),
+                        (None, Some(folder)) => format_bytes_short(folder.bytes),
+                        (None, None) => format_file_size(entry.size_bytes, entry.is_dir),
+                    };
+                    let rect = of(6.0, 14.0, 16.0);
+                    self.text.draw_text_right(&mut vp, &size, rect, FontFace::Regular, font_px, secondary_txt);
+                    continue;
+                }
+                let date = |unix_secs| format_macos_date(unix_secs, model.utc_offset_secs, ctx.now_local);
+                let (said, rect) = match column.column {
+                    SortColumn::Kind => (Cow::Borrowed(entry.kind_label.as_str()), of(8.0, 14.0, 16.0)),
+                    SortColumn::DateAdded => (date(entry.added_unix_secs()).into(), of(8.0, 16.0, 20.0)),
+                    SortColumn::LastOpened => (date(entry.accessed_unix_secs).into(), of(8.0, 16.0, 20.0)),
+                    SortColumn::Tags => {
+                        let tags: Vec<&str> = entry.tags.iter().map(|tag| tag.label()).collect();
+                        (tags.join(", ").into(), of(8.0, 14.0, 16.0))
+                    }
+                    _ => (date(entry.modified_unix_secs).into(), of(8.0, 16.0, 20.0)),
+                };
+                self.text.draw_text_in_rect(&mut vp, &said, rect, FontFace::Regular, font_px, secondary_txt);
+            }
         }
 
         // Authentic macOS 26.7.5 Tahoe Finder: continue alternating rounded zebra pills to the
@@ -1081,11 +1187,16 @@ impl FinderRenderer {
         let row_inset_x = (10.0 * s).round();
         let pill_w = (layout.content_viewport.width - row_inset_x * 2.0 - 8.0 * s).max(80.0);
         let pill_h = (layout.row_height - 2.0).max(16.0);
-        let mut filler_idx = total_items;
+        // The stripes go on from the last file's, from where it ends.
+        let last = total_items - 1;
+        let below = layout.span_of(ViewMode::List, last).1;
+        let last_place = layout.place_in_group(last);
+        let first_filler = last_place + 1;
+        let mut filler_idx = first_filler;
         loop {
             let y = layout.content_viewport.y
-                + (filler_idx as f32) * layout.row_height
-                - ctrl.content_scroll.offset()
+                + (below + (filler_idx - first_filler) as f32 * layout.row_height)
+                - ctrl.content_scroll.offset().round()
                 + (2.0 * s).round();
             if y >= layout.content_viewport.bottom() {
                 break;
@@ -1115,15 +1226,16 @@ impl FinderRenderer {
             return;
         }
         if tab.visible_len() == 0 {
-            self.text.draw_text_centered(&mut vp, finder_strings().empty_folder, layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
+            self.text.draw_text_centered(&mut vp, Self::nothing_here(model), layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             return;
         }
 
         let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
         let icon_sz = layout.icon_size.round().max(14.0) as u32;
-        let font_px = (12.0 * s * zoom.clamp(0.9, 1.15)).round();
+        let font_px = (12.0 * s * zoom.clamp(0.9, 1.15) * model.config.text_scale()).round();
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 
+        self.draw_group_headings(&mut vp, ctrl);
         for cell in &layout.icon_cells {
             let Some(entry) = tab.visible_entry(cell.visible_idx) else {
                 continue;
@@ -1175,11 +1287,25 @@ impl FinderRenderer {
                     edit_h,
                 );
                 self.draw_inline_rename_field(&mut vp, edit_r, &rename.field, font_px, theme, s);
+            } else if model.config.labels_on_the_right {
+                self.draw_label_beside(&mut vp, entry, cell.label_rect, font_px, (txt_col, pill_bg), model, s);
             } else {
+                let mut label = cell.label_rect;
+                if model.config.show_item_info {
+                    let line = (15.0 * s * model.config.text_scale()).round();
+                    label.height -= line;
+                    let fits = self.text.measure_width(&entry.name, FontFace::Regular, font_px) <= label.width;
+                    let lines = if fits { 1.0 } else { 2.0 };
+                    let below = label.y + lines * (font_px * 1.28).round();
+                    let info = RectF::new(label.x, below, label.width, line);
+                    let small = (font_px - s).round();
+                    let said = item_info(model, entry);
+                    self.text.draw_text_centered(&mut vp, &said, info, FontFace::Regular, small, theme.drop_target_ring);
+                }
                 self.text.draw_text_two_lines_centered(
                     &mut vp,
                     &entry.name,
-                    cell.label_rect,
+                    label,
                     FontFace::Regular,
                     font_px,
                     txt_col,
@@ -1189,6 +1315,165 @@ impl FinderRenderer {
         }
 
         Self::draw_content_scrollbar(&mut vp, ctrl);
+    }
+
+    /// The chosen file, large, over a row with all of them.
+    fn render_gallery_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let (layout, model) = (&ctrl.layout, &ctrl.model);
+        let (theme, s, tab) = (&model.theme, layout.scale, model.active_tab());
+        let Some(gallery) = layout.gallery else {
+            return;
+        };
+        let mut vp = canvas.with_clip(ClipRect::from_rect_f(layout.content_viewport));
+        if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
+            self.render_status_card(&mut vp, ctx);
+            return;
+        }
+        if tab.visible_len() == 0 {
+            let (face, size) = (FontFace::Regular, (13.0 * s).round());
+            let nothing = Self::nothing_here(model);
+            self.text.draw_text_centered(&mut vp, nothing, layout.content_viewport, face, size, theme.text_muted);
+            return;
+        }
+
+        vp.fill_rect(RectF::new(gallery.strip.x, gallery.strip.y, gallery.strip.width, 1.0), theme.divider_hairline);
+        let drop = model.drag.as_ref().and_then(|drag| drag.drop_target.as_ref());
+        for cell in &layout.icon_cells {
+            let Some(entry) = tab.visible_entry(cell.visible_idx) else {
+                continue;
+            };
+            let around = inset(cell.icon_rect, -4.0 * s);
+            let radius = 8.0 * s;
+            let is_drop = matches!(
+                drop,
+                Some(DropTarget::EntryFolder { entry_idx, .. }) if *entry_idx == cell.visible_idx
+            );
+            if is_drop {
+                vp.fill_rounded_rect(around, radius, theme.drop_target_fill);
+                vp.stroke_rounded_rect_specular(around, radius, theme.drop_target_ring, theme.drop_target_ring);
+            } else if tab.selection.is_selected(cell.visible_idx) {
+                vp.fill_rounded_rect(around, radius, theme.sidebar_item_active_bg);
+            } else if ctrl.hovered == FinderHitTarget::IconCell(cell.visible_idx) {
+                vp.fill_rounded_rect(around, radius, theme.row_hover_bg);
+            }
+            let size = cell.icon_rect.width.round().max(14.0) as u32;
+            self.draw_entry_icon(&mut vp, entry, cell.icon_rect, size, ctx.os_icons, theme);
+        }
+        draw_overlay_scrollbar_horizontal(
+            &mut vp,
+            gallery.strip,
+            ctrl.miller_scroll_x.offset(),
+            ctrl.miller_scroll_x.max_offset,
+            ctrl.miller_scroll_x.scrollbar_alpha,
+            false,
+            &Self::tokens_for(model),
+            s,
+        );
+
+        let Some(entry) = tab.active_entry_for_view(ViewMode::Gallery) else {
+            return;
+        };
+        let name_px = (13.0 * s * model.config.text_scale()).round();
+        if let Some(rename) = model.rename.as_ref().filter(|rename| rename.target_path == entry.path) {
+            let width = (gallery.name.width * 0.6).min(360.0 * s).round();
+            let height = (24.0 * s).round();
+            let field = RectF::new(
+                (gallery.name.center_x() - width * 0.5).round(),
+                (gallery.name.center_y() - height * 0.5).round(),
+                width,
+                height,
+            );
+            self.draw_inline_rename_field(&mut vp, field, &rename.field, name_px, theme, s);
+        } else {
+            let room = gallery.name;
+            let (face, ink) = (FontFace::Semibold, theme.text_primary);
+            self.text.draw_text_centered(&mut vp, &entry.name, room, face, name_px, ink);
+        }
+
+        let mut stage = vp.with_clip(ClipRect::from_rect_f(inset(gallery.stage, -12.0 * s)));
+        let shown = model.gallery.as_ref().filter(|shown| shown.entry.path == entry.path);
+        match shown.map(|shown| (&shown.content, shown.scroll_y)) {
+            Some((QuickLookContent::Image { bitmap, .. }, _)) => {
+                draw_media_preview(&mut stage, bitmap, gallery.stage, false, 0.0, s);
+            }
+            Some((QuickLookContent::PdfPage { bitmap, .. }, _)) => {
+                draw_media_preview(&mut stage, bitmap, gallery.stage, true, 0.0, s);
+            }
+            Some((QuickLookContent::Text { lines, truncated }, scroll_y)) => {
+                draw_text_preview(
+                    &mut stage,
+                    &mut self.text,
+                    gallery.stage,
+                    lines,
+                    &entry.extension,
+                    *truncated,
+                    scroll_y,
+                    0.85,
+                    &Self::tokens_for(model),
+                    s,
+                );
+            }
+            _ => {
+                let room = gallery.stage.width.min(gallery.stage.height);
+                let side = (room * 0.86).min(256.0 * s).round().max(16.0);
+                let icon = RectF::new(
+                    (gallery.stage.center_x() - side * 0.5).round(),
+                    (gallery.stage.center_y() - side * 0.5).round(),
+                    side,
+                    side,
+                );
+                self.draw_entry_icon(&mut stage, entry, icon, side as u32, ctx.os_icons, theme);
+            }
+        }
+    }
+
+    /// The name of a file at the right of its icon, and what it is under it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_label_beside(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        entry: &FileEntry,
+        rect: RectF,
+        font_px: f32,
+        (color, pill): (u32, Option<u32>),
+        model: &FinderModel,
+        s: f32,
+    ) {
+        let line = (font_px * 1.5).round();
+        let info = model.config.show_item_info.then(|| item_info(model, entry));
+        let height = if info.is_some() { line * 2.0 } else { line };
+        let mut name = RectF::new(rect.x, (rect.center_y() - height * 0.5).round(), rect.width, line);
+        if let Some(pill) = pill {
+            let width = self.text.measure_width(&entry.name, FontFace::Regular, font_px).min(rect.width);
+            let behind = RectF::new(name.x - 5.0 * s, name.y, width + 10.0 * s, name.height);
+            canvas.fill_rounded_rect(behind, 5.0 * s, pill);
+        }
+        self.text.draw_text_in_rect(canvas, &entry.name, name, FontFace::Regular, font_px, color);
+        if let Some(info) = info {
+            name.y += line;
+            let small = (font_px - s).round();
+            self.text.draw_text_in_rect(canvas, &info, name, FontFace::Regular, small, model.theme.drop_target_ring);
+        }
+    }
+
+    /// The headings of the groups on screen, each under a line but the first.
+    fn draw_group_headings(&mut self, canvas: &mut Canvas<'_>, ctrl: &FinderController) {
+        let (layout, theme) = (&ctrl.layout, &ctrl.model.theme);
+        let s = layout.scale;
+        for heading in &layout.group_headings {
+            let Some(group) = ctrl.model.active_tab().groups.get(heading.group) else {
+                continue;
+            };
+            let rect = heading.rect;
+            let inset = (18.0 * s).round();
+            let inside = RectF::new(rect.x + inset, rect.y, (rect.width - inset * 2.0).max(20.0), rect.height);
+            if heading.group > 0 {
+                canvas.fill_rect(RectF::new(inside.x, rect.y, inside.width, 1.0), theme.divider_hairline);
+            }
+            let size = (12.5 * s).round();
+            self.text.draw_text_in_rect(canvas, &group.title, inside, FontFace::Semibold, size, theme.text_secondary);
+        }
     }
 
     fn render_miller_view(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
@@ -1473,11 +1758,12 @@ impl FinderRenderer {
                 theme.text_primary,
             );
             y += (20.0 * s).round();
-            let sub = format!(
-                "{} - {}",
-                entry.kind_label,
-                format_file_size(entry.size_bytes, entry.is_dir)
+            let disk = model.disk_at(&entry.path);
+            let size = entry.drive_total_bytes.map_or_else(
+                || format_file_size(entry.size_bytes, entry.is_dir),
+                format_bytes_short,
             );
+            let sub = format!("{} - {size}", entry.kind_label);
             self.text.draw_text_centered(
                 &mut ic,
                 &sub,
@@ -1499,9 +1785,19 @@ impl FinderRenderer {
                 .parent()
                 .map(finder_core::model::directory_display_title)
                 .unwrap_or_default();
-            let meta_rows = [
+            let of_the_disk = disk.map(|disk| {
+                let bytes = |bytes| if disk.total_bytes > 0 { format_bytes_short(bytes) } else { String::new() };
+                [
+                    (t.kind, entry.kind_label.clone()),
+                    (t.disk_format, disk.format.clone()),
+                    (t.capacity, bytes(disk.total_bytes)),
+                    (t.disk_available, bytes(disk.free_bytes)),
+                    (t.disk_used, bytes(disk.total_bytes.saturating_sub(disk.free_bytes))),
+                ]
+            });
+            let meta_rows = of_the_disk.unwrap_or_else(|| [
                 (t.kind, entry.kind_label.clone()),
-                (t.size, format_file_size(entry.size_bytes, entry.is_dir)),
+                (t.size, size),
                 (
                     t.modified,
                     format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local),
@@ -1511,9 +1807,9 @@ impl FinderRenderer {
                     format_macos_date(entry.created_unix_secs, model.utc_offset_secs, ctx.now_local),
                 ),
                 (t.preview_where, parent_name),
-            ];
+            ]);
             let max_meta_y = insp.action_quick_look.y - (10.0 * s).round();
-            for (k, v) in meta_rows {
+            for (k, v) in meta_rows.into_iter().filter(|(_, said)| disk.is_none() || !said.is_empty()) {
                 if my + (18.0 * s) > max_meta_y {
                     break;
                 }
@@ -1553,12 +1849,16 @@ impl FinderRenderer {
                 &mut ic,
                 ctrl,
                 insp,
-                [
-                    (InspectorActionKind::QuickLook, t.inspector_quick_look),
-                    (InspectorActionKind::Open, t.inspector_open),
-                    (InspectorActionKind::CopyPath, t.inspector_copy_path),
-                    (InspectorActionKind::Reveal, fourth_label),
-                ],
+                if ctrl.is_the_trash_on_show() {
+                    ctrl.inspector_deeds()
+                } else {
+                    [
+                        (InspectorActionKind::QuickLook, t.inspector_quick_look),
+                        (InspectorActionKind::Open, t.inspector_open),
+                        (InspectorActionKind::CopyPath, t.inspector_copy_path),
+                        (InspectorActionKind::Reveal, fourth_label),
+                    ]
+                },
                 &tokens,
                 s,
             );
@@ -1641,12 +1941,7 @@ impl FinderRenderer {
                 &mut ic,
                 ctrl,
                 insp,
-                [
-                    (InspectorActionKind::QuickLook, t.rename_btn),
-                    (InspectorActionKind::Open, t.duplicate),
-                    (InspectorActionKind::CopyPath, t.inspector_copy_path),
-                    (InspectorActionKind::Reveal, t.move_to_trash),
-                ],
+                ctrl.inspector_deeds(),
                 &tokens,
                 s,
             );
@@ -1793,10 +2088,9 @@ impl FinderRenderer {
             }
 
             // Mini folder / drive icon
-            let mask = if seg.is_drive {
-                self.icons.sidebar_mask(SidebarIconKind::Drive, icon_sz)
-            } else {
-                self.icons.folder_mask(icon_sz)
+            let mask = match seg.icon {
+                Some(kind) => self.icons.sidebar_mask(kind, icon_sz),
+                None => self.icons.folder_mask(icon_sz),
             };
             let mask_side = mask.len().isqrt();
             let ix = (seg.rect.x + 5.0 * s).round() as i32;
@@ -2304,6 +2598,15 @@ impl FinderRenderer {
             (11.5 * s).round(),
             theme.text_muted,
         );
+
+        if let Some(track) = layout.icon_size_track {
+            let at = ((model.config.user_zoom_scale - 0.75) / 1.25).clamp(0.0, 1.0);
+            let radius = 5.5 * s;
+            canvas.fill_rounded_rect(track, track.height * 0.5, theme.divider_hairline);
+            let held = ctx.controller.hovered == FinderHitTarget::IconSizeTrack;
+            let color = if held { theme.text_secondary } else { theme.text_muted };
+            canvas.fill_circle(track.x + track.width * at, track.center_y(), radius, color);
+        }
     }
 
     /// Renders a centered macOS Tahoe Liquid Glass Connecting/Loading spinner card or
@@ -2765,7 +3068,7 @@ impl FinderRenderer {
         os_icons: &HashMap<String, IconBitmap>,
         theme: &finder_core::FinderTheme,
     ) {
-        if entry.is_dir && entry.kind != finder_core::FileKind::Drive {
+        if entry.is_dir && !entry.kind.is_drive() {
             let bmp = self.icons.folder_icon(entry.folder_glyph, size, theme);
             canvas.blit_bitmap(bmp, rect, 1.0);
             return;
@@ -2776,7 +3079,7 @@ impl FinderRenderer {
                 || finder_core::FileKind::is_previewable_pdf(&entry.extension))
         {
             self.key_buf.clear();
-            self.key_buf.push_str("thumb:");
+            let _ = write!(self.key_buf, "thumb:{}:", entry.modified_unix_secs);
             push_lowercase(&mut self.key_buf, &entry.path.to_string_lossy());
             if let Some(thumb_bmp) = os_icons.get(&self.key_buf) {
                 self.blit_cached_bitmap(canvas, thumb_bmp, rect);
@@ -2808,6 +3111,11 @@ impl FinderRenderer {
         let fallback = self.icons.file_icon(entry.kind, &entry.extension, size);
         canvas.blit_bitmap(fallback, rect, 1.0);
     }
+}
+
+/// `rect` with each side `by` further in.
+fn inset(rect: RectF, by: f32) -> RectF {
+    RectF::new(rect.x + by, rect.y + by, rect.width - by * 2.0, rect.height - by * 2.0)
 }
 
 fn push_clip_rect(out: &mut Vec<ScreenRect>, clip: ClipRect) {
@@ -2850,6 +3158,7 @@ mod tests {
                         size_bytes: 0,
                         modified_unix_secs: 1_700_000_000,
                         created_unix_secs: 1_700_000_000,
+                        accessed_unix_secs: 0,
                         extension: String::new(),
                     },
                     vec![finder_core::TagColor::Blue],
@@ -2865,6 +3174,7 @@ mod tests {
                         size_bytes: 2048,
                         modified_unix_secs: 1_700_000_200,
                         created_unix_secs: 1_700_000_200,
+                        accessed_unix_secs: 0,
                         extension: "rs".to_string(),
                     },
                     Vec::new(),
@@ -2890,7 +3200,7 @@ mod tests {
             second: 0,
         };
 
-        for mode in [ViewMode::List, ViewMode::Icons, ViewMode::Columns] {
+        for mode in ViewMode::ALL {
             let mut m = model.clone();
             m.set_view_mode(mode);
             let ctrl = FinderController::new(m, w as f32, h as f32, 1.0);
@@ -2973,6 +3283,7 @@ mod tests {
                         size_bytes: 0,
                         modified_unix_secs: 1_765_831_740,
                         created_unix_secs: 1_765_831_740,
+                        accessed_unix_secs: 0,
                         extension: String::new(),
                     },
                     Vec::new(),
@@ -2988,6 +3299,7 @@ mod tests {
                         size_bytes: 15_900_000,
                         modified_unix_secs: 1_765_831_740,
                         created_unix_secs: 1_765_831_740,
+                        accessed_unix_secs: 0,
                         extension: "mp4".to_string(),
                     },
                     Vec::new(),
@@ -3107,6 +3419,7 @@ mod tests {
                     size_bytes: 2_450_000 + (i as u64) * 1024,
                     modified_unix_secs: 1_796_397_960 - (i as i64) * 3600,
                     created_unix_secs: 1_796_397_960 - (i as i64) * 3600,
+                    accessed_unix_secs: 0,
                     extension: ext.to_string(),
                 },
                 Vec::new(),
@@ -3148,15 +3461,11 @@ mod tests {
             let _ = std::hint::black_box(frame_pdf_thumbnail(&raw_pdf, 128));
         });
 
-        // 2. Render benchmarks at 1x (1140x700) and 2x (2280x1400) with real TrueType fonts if present
-        let mut sys_fonts = SystemFonts::default();
-        if let Ok(reg) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-            sys_fonts.regular = reg;
-        }
-        if let Ok(sb) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
-            sys_fonts.semibold = sb;
-        }
-        println!("BENCH truetype_loaded={}", !sys_fonts.regular.is_empty());
+        // 2. Render benchmarks at 1x (1140x700) and 2x (2280x1400) with the real font
+        let sys_fonts = SystemFonts {
+            load_face: Some(|slot| mako_ui::ipanema(slot).unwrap_or_default().into()),
+            ..SystemFonts::default()
+        };
 
         for (scale_lbl, w, h, dpi) in [("1x", 1140usize, 700usize, 1.0f32), ("2x", 2280, 1400, 2.0)] {
             let mut renderer = FinderRenderer::new(&sys_fonts);
@@ -3223,10 +3532,276 @@ mod tests {
         }
     }
 
+    /// `count` files and folders of every kind, and a picture for each.
+    fn many_files(count: u64) -> (Vec<FileEntry>, HashMap<String, IconBitmap>) {
+        const EXTENSIONS: [&str; 8] = ["txt", "pdf", "docx", "rs", "zip", "mp3", "json", "jpg"];
+        const NAMES: [&str; 5] = ["Relatório", "nota", "build", "Projeto final", "música"];
+        let picture = IconBitmap::new(128, 96, (0..128 * 96).map(|i| 0xFF00_0000 | (i * 1973)).collect());
+        let picture = crate::icons::frame_image_thumbnail(&picture, 128);
+        let mut os_icons = HashMap::new();
+        let files: Vec<FileEntry> = (0..count)
+            .map(|i| {
+                let is_dir = i % 50 == 0;
+                let ext = EXTENSIONS[(i * 7 % 8) as usize];
+                let name = match is_dir {
+                    true => format!("Pasta {i}"),
+                    false => format!("{} {}.{ext}", NAMES[(i * 3 % 5) as usize], i * 7919 % 5000),
+                };
+                let entry = FileEntry::from_raw(
+                    FsEntryRaw {
+                        path: PathBuf::from(format!(r"C:\Users\Someone\Pictures\{name}")),
+                        name,
+                        is_dir,
+                        is_hidden: false,
+                        is_system: false,
+                        is_symlink: false,
+                        size_bytes: i * 9173 % 5_000_000,
+                        modified_unix_secs: 1_796_397_960 - (i as i64 * 7177 % 9_000_000),
+                        created_unix_secs: 1_796_397_960 - (i as i64 * 3571 % 9_000_000),
+                        accessed_unix_secs: 0,
+                        extension: if is_dir { String::new() } else { ext.to_string() },
+                    },
+                    Vec::new(),
+                );
+                let key = entry.thumbnail_cache_key().unwrap_or_else(|| entry.icon_cache_key());
+                os_icons.entry(key).or_insert_with(|| picture.clone());
+                entry
+            })
+            .collect();
+        (files, os_icons)
+    }
+
+    /// A scroll moves everything in the list by the same whole pixels at once: a file's icon, its
+    /// name, its date and the stripe under it do not tremble against each other on the way.
+    #[test]
+    fn a_scroll_moves_all_of_a_row_together() {
+        let (files, os_icons) = many_files(160);
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 24, hour: 14, minute: 0, second: 0 };
+        let fonts = SystemFonts {
+            load_face: Some(|slot| mako_ui::ipanema(slot).unwrap_or_default().into()),
+            ..SystemFonts::default()
+        };
+        let mut renderer = FinderRenderer::new(&fonts);
+        for (view_mode, scale) in [
+            (ViewMode::List, 1.0f32),
+            (ViewMode::List, 1.25),
+            (ViewMode::Icons, 1.0),
+            (ViewMode::Columns, 1.0),
+        ] {
+            let (w, h) = ((760.0 * scale) as usize, (360.0 * scale) as usize);
+            let model = FinderModel::new(
+                FinderConfig { view_mode, ..Default::default() },
+                TagStore::new(),
+                FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures")),
+                0,
+            );
+            let mut ctrl = FinderController::new(model, w as f32, h as f32, scale);
+            ctrl.model.active_tab_mut().set_entries(files.clone(), SortColumn::Name, SortOrder::Asc, true, None);
+            ctrl.recompute_layout();
+            let view = ctrl.layout.content_viewport;
+            let (left, right) = (view.x as usize + 2, view.right() as usize - (24.0 * scale) as usize);
+            let (top, bottom) = (view.y as usize + 8, view.bottom() as usize - 8);
+            let mut drawn_at = |offset: f32| {
+                let mut buf = vec![0u32; w * h];
+                if let Some(column) = ctrl.model.active_tab_mut().miller_columns.first_mut() {
+                    column.scroll.set_bounds(10_000.0, 100.0);
+                    column.scroll.jump_to(offset);
+                }
+                ctrl.layout.place_content(&ctrl.model, offset, 0.0);
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+                buf
+            };
+            let still = drawn_at(40.0);
+            assert!(still != drawn_at(41.0), "{view_mode:?} did not scroll");
+            for step in 0..=10 {
+                let offset = 40.0 + step as f32 * 0.1;
+                let moved = drawn_at(offset);
+                // How far each upright strip went: by nothing, by a pixel, or by neither.
+                let mut went = std::collections::BTreeMap::new();
+                for x in left..right {
+                    let by = |pixels: usize| (top..bottom).all(|y| moved[y * w + x] == still[(y + pixels) * w + x]);
+                    let far = match (by(0), by(1)) {
+                        (true, true) => continue,
+                        (true, false) => "stays",
+                        (false, true) => "goes",
+                        (false, false) => "neither",
+                    };
+                    *went.entry(far).or_insert(0usize) += 1;
+                }
+                assert!(
+                    !went.contains_key("neither") && went.len() <= 1,
+                    "{view_mode:?} at {scale}, scrolled by {offset}: {went:?}"
+                );
+            }
+        }
+    }
+
+    /// Only what changed is drawn, and it has to come out as if all of it had been: files that the
+    /// pointer goes over, the selection, a scroll and the scrollbar that fades after it.
+    #[test]
+    fn what_is_drawn_in_parts_is_what_a_whole_drawing_gives() {
+        use finder_ui::{KeyCode, Modifiers, UiInput};
+
+        let (files, os_icons) = many_files(160);
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 24, hour: 14, minute: 0, second: 0 };
+        let fonts = SystemFonts {
+            load_face: Some(|slot| mako_ui::ipanema(slot).unwrap_or_default().into()),
+            ..SystemFonts::default()
+        };
+        let mods = Modifiers::default();
+        let (mut in_parts, mut whole) = (FinderRenderer::new(&fonts), FinderRenderer::new(&fonts));
+        for (view_mode, reduced, scale) in [
+            (ViewMode::List, false, 1.0f32),
+            (ViewMode::List, true, 1.25),
+            (ViewMode::Icons, false, 1.0),
+            (ViewMode::Columns, false, 1.0),
+            (ViewMode::Gallery, false, 1.0),
+        ] {
+            let (w, h) = ((560.0 * scale) as usize, (300.0 * scale) as usize);
+            let model = FinderModel::new(
+                FinderConfig { view_mode, ..Default::default() },
+                TagStore::new(),
+                FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures")),
+                0,
+            );
+            let mut ctrl = FinderController::new(model, w as f32, h as f32, scale);
+            ctrl.model.active_tab_mut().set_entries(files.clone(), SortColumn::Name, SortOrder::Asc, true, None);
+            ctrl.set_reduced_motion(reduced);
+            ctrl.recompute_layout();
+            let view = ctrl.layout.content_viewport;
+            let (mut kept, mut fresh) = (vec![0u32; w * h], vec![0u32; w * h]);
+            let mut inputs = vec![None];
+            for step in 0..8 {
+                let (x, y) = (view.x + 40.0 + step as f32 * 9.0 * scale, view.y + step as f32 * 23.0 * scale);
+                inputs.push(Some(UiInput::PointerMove { x, y, mods }));
+            }
+            for _ in 0..4 {
+                inputs.push(Some(UiInput::KeyDown { key: KeyCode::Down, mods }));
+            }
+            let (x, y) = (view.x + 60.0, view.y + 90.0);
+            inputs.push(Some(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, mods }));
+            inputs.extend(std::iter::repeat_with(|| None).take(56));
+            inputs.push(Some(UiInput::PointerMove { x: view.right() - 6.0, y: view.y + 20.0, mods }));
+            inputs.push(Some(UiInput::PointerLeave));
+            inputs.push(Some(UiInput::KeyDown { key: KeyCode::Up, mods }));
+            inputs.extend(std::iter::repeat_with(|| None).take(8));
+            for (at, input) in inputs.into_iter().enumerate() {
+                if let Some(input) = input {
+                    ctrl.handle_input(input);
+                } else {
+                    ctrl.step_animations(1.0 / 40.0);
+                }
+                let dirty = ctrl.take_dirty();
+                let ctx = FinderRenderContext { controller: &ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                in_parts.render(&ctx, dirty, w, h, &mut kept);
+                if at % 4 != 0 && at > 16 {
+                    continue;
+                }
+                whole.render(&ctx, DirtyRegion::FULL, w, h, &mut fresh);
+                let other = (0..w * h).find(|&i| kept[i] != fresh[i]);
+                assert!(
+                    other.is_none(),
+                    "{view_mode:?} at step {at} ({dirty:?}): pixel {:?} is not up to date",
+                    other.map(|i| (i % w, i / w)),
+                );
+            }
+        }
+    }
+
+    /// What using a folder of 5,000 files costs, a frame at a time, and the sum of every pixel
+    /// drawn on the way: a change meant to be quicker alone leaves the sums as they were.
+    #[test]
+    #[ignore = "release perf benchmark"]
+    fn finder_use_bench() {
+        use std::time::Instant;
+
+        use finder_ui::{KeyCode, Modifiers, UiInput};
+
+        let (files, os_icons) = many_files(5000);
+        let now_local = LocalDateTime { year: 2026, month: 12, day: 24, hour: 14, minute: 0, second: 0 };
+        let fonts = SystemFonts {
+            load_face: Some(|slot| mako_ui::ipanema(slot).unwrap_or_default().into()),
+            ..SystemFonts::default()
+        };
+        let told = |what: &str, times: &mut Vec<f64>, sum: u64| {
+            times.sort_by(f64::total_cmp);
+            let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
+            println!("USE {what:<26} {:>9.1} {:>9.1} {:>9.1} us  {sum:016x}", at(0.5), at(0.95), at(1.0));
+        };
+        for (view_mode, label) in [(ViewMode::List, "list"), (ViewMode::Icons, "icons"), (ViewMode::Columns, "columns")] {
+            for (scale, w, h) in [(1.0f32, 1140usize, 700usize), (2.0, 2280, 1400)] {
+                let model = FinderModel::new(
+                    FinderConfig { view_mode, show_path_bar: true, ..Default::default() },
+                    TagStore::new(),
+                    FinderLocation::Directory(PathBuf::from(r"C:\Users\Someone\Pictures")),
+                    0,
+                );
+                let mut ctrl = FinderController::new(model, w as f32, h as f32, scale);
+                let (mut times, mut buf) = (Vec::new(), vec![0u32; w * h]);
+                for _ in 0..5 {
+                    let given = files.clone();
+                    let start = Instant::now();
+                    ctrl.model.active_tab_mut().set_entries(given, SortColumn::Name, SortOrder::Asc, true, Some(1 << 36));
+                    ctrl.recompute_layout();
+                    times.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+                told(&format!("{label}@{scale} open 5000"), &mut times, 0);
+                let start = Instant::now();
+                let mut renderer = FinderRenderer::new(&fonts);
+                let _ = renderer.text.measure_width("a", FontFace::Regular, 12.0);
+                let _ = renderer.text.measure_width("a", FontFace::Semibold, 12.0);
+                told(&format!("{label}@{scale} fonts"), &mut vec![start.elapsed().as_secs_f64() * 1e6], 0);
+                let mut run = |what: &str, ctrl: &mut FinderController, inputs: Vec<UiInput>| {
+                    let (mut times, mut sum) = (Vec::new(), 0xcbf2_9ce4_8422_2325u64);
+                    let still = std::iter::repeat_n(None, 400);
+                    let settles = what != "first" && what != "fade";
+                    for input in inputs.into_iter().map(Some).chain(still.take(if settles { 400 } else { 0 })) {
+                        let is_input = input.is_some();
+                        let start = Instant::now();
+                        if let Some(input) = input {
+                            ctrl.handle_input(input);
+                        }
+                        ctrl.step_animations(1.0 / 120.0);
+                        let dirty = ctrl.take_dirty();
+                        if !dirty.is_empty() {
+                            let ctx = FinderRenderContext { controller: ctrl, os_icons: &os_icons, now_local, glass_backdrop: true };
+                            renderer.render(&ctx, dirty, w, h, &mut buf);
+                        }
+                        if is_input {
+                            times.push(start.elapsed().as_secs_f64() * 1e6);
+                        } else if !ctrl.is_animating() {
+                            break;
+                        }
+                        for &px in &buf {
+                            sum = (sum ^ u64::from(px)).wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                    told(&format!("{label}@{scale} {what}"), &mut times, sum);
+                };
+                let mods = Modifiers::default();
+                let ctrl_key = Modifiers { ctrl: true, ..Modifiers::default() };
+                let cx = if view_mode == ViewMode::Columns { ctrl.layout.content_viewport.x + 60.0 * scale } else { w as f32 * 0.6 };
+                let cy = h as f32 * 0.5;
+                let wheel = |delta_y: f32| UiInput::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y, mods };
+                let nowhere = |n: usize| (0..n).map(|_| UiInput::PointerMove { x: cx, y: cy, mods }).collect::<Vec<_>>();
+                run("first", &mut ctrl, nowhere(1));
+                run("scroll", &mut ctrl, (0..90).map(|i| wheel(if i < 60 { -1.0 } else { 1.0 })).collect());
+                run("wheel", &mut ctrl, vec![wheel(-1.0)]);
+                ctrl.handle_input(wheel(-1.0));
+                run("fade", &mut ctrl, nowhere(180));
+                run("pointer in files", &mut ctrl, (0..90).map(|i| UiInput::PointerMove { x: cx + i as f32, y: h as f32 * 0.2 + i as f32 * 5.0 * scale, mods }).collect());
+                run("pointer in sidebar", &mut ctrl, (0..60).map(|i| UiInput::PointerMove { x: 80.0 * scale, y: (60.0 + i as f32 * 8.0) * scale, mods }).collect());
+                run("arrow keys", &mut ctrl, (0..60).map(|_| UiInput::KeyDown { key: KeyCode::Down, mods }).collect());
+                run("search", &mut ctrl, std::iter::once(UiInput::KeyDown { key: KeyCode::Char('f'), mods: ctrl_key }).chain("rel 12".chars().map(UiInput::CharInput)).collect());
+            }
+        }
+    }
+
     /// The window blurs what is behind the sidebar only (`set_glass_width`).
     #[test]
     fn nothing_shows_through_right_of_the_sidebar() {
-        for view_mode in [ViewMode::List, ViewMode::Icons, ViewMode::Columns] {
+        for view_mode in ViewMode::ALL {
             for theme in [FinderThemeMode::Light, FinderThemeMode::Dark] {
                 let config =
                     FinderConfig { view_mode, theme, show_preview_pane: true, ..Default::default() };

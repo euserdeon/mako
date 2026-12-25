@@ -12,10 +12,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
-use shell_core::i18n::{active_language, fill, finder_strings, ui_strings};
+use finder_ui::FinderCommand;
+use shell_core::app_menus::{AppCommand, AppMenu, AppMenuRow};
 use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
 
+use crate::app_menus::Actions;
 use crate::app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow, ModalTask,
     WinCursor, WinModifiers,
@@ -23,8 +25,9 @@ use crate::app_window::{
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{CaptureSource, menu_adapter};
 use crate::glass_menu::{
-    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_menu,
+    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, show_glass_menu,
 };
+use crate::glass_panels::{Answer, show_choice_dialog};
 use crate::ole_drag::start_ole_file_drag;
 
 pub use crate::app_window::{WM_APP_WINDOW_WAKE as WM_APP_FINDER_WAKE, vk};
@@ -49,15 +52,23 @@ pub enum FinderWindowEvent {
     SystemThemeChanged(bool),
     SystemMotionChanged(bool),
     WallpaperChanged,
+    /// A disk was put in or taken out.
+    DisksChanged,
     MoveFinished,
     ExternalDrop(Vec<PathBuf>),
+    FilesOver(Option<(f32, f32)>),
     WorkerWake,
     AnimationTick,
     SmokeTimeout,
     PaintRequested,
     CloseRequested,
-    ContextMenuSelected(FinderMenuAction),
+    /// The number of the row that was chosen.
+    ContextMenuSelected(u32),
     ContextMenuDismissed,
+    /// What the user said to a question: whether to go ahead.
+    Answered(Answer),
+    /// A row of the menu bar's menus was chosen.
+    BarCommand(FinderCommand),
 }
 
 impl FinderWindowEvent {
@@ -102,8 +113,10 @@ impl FinderWindowEvent {
             AppWindowEvent::SystemThemeChanged(dark) => Self::SystemThemeChanged(dark),
             AppWindowEvent::SystemMotionChanged(reduced) => Self::SystemMotionChanged(reduced),
             AppWindowEvent::WallpaperChanged => Self::WallpaperChanged,
+            AppWindowEvent::DisksChanged => Self::DisksChanged,
             AppWindowEvent::MoveFinished => Self::MoveFinished,
             AppWindowEvent::ExternalDrop(paths) => Self::ExternalDrop(paths),
+            AppWindowEvent::FilesOver(at) => Self::FilesOver(at),
             AppWindowEvent::WorkerWake => Self::WorkerWake,
             AppWindowEvent::AnimationTick => Self::AnimationTick,
             AppWindowEvent::SmokeTimeout => Self::SmokeTimeout,
@@ -113,84 +126,82 @@ impl FinderWindowEvent {
     }
 }
 
-/// Menu actions returned by `FinderWindowCtx::queue_context_menu`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinderMenuAction {
-    Open,
-    OpenInNewTab,
-    QuickLook,
-    NewFolder,
-    Cut,
-    Copy,
-    CopyPath,
-    Duplicate,
-    Paste,
-    Rename,
-    BatchRename,
-    Undo,
-    Redo,
-    Trash,
-    DeletePermanent,
-    OpenInTerminal,
-    RevealInExplorer,
-    Properties,
-    ToggleHidden,
-    ToggleFoldersFirst,
-    TogglePathBar,
-    TogglePreviewPane,
-    AddToSidebar,
-    RemoveFromSidebar,
-    GoToFolder,
-    NewTab,
-    ToggleTag(u8),
-    SortBy(finder_core::SortColumn),
-}
-
-/// Configuration for building the Finder Tidal Glass popup menu.
+/// A menu of the Finder's, on the Dock's glass.
 #[derive(Debug, Clone)]
 pub struct FinderMenuSpec {
-    pub is_item_menu: bool,
-    pub is_single_item: bool,
-    pub is_single_dir: bool,
-    pub is_pinned_favorite: bool,
-    pub selected_count: usize,
-    pub is_toolbar_tags_only: bool,
-    pub is_toolbar_more_only: bool,
-    pub is_path_bar_menu: bool,
-    pub is_sidebar_favorite_menu: bool,
-    pub can_paste: bool,
-    pub can_create_folder: bool,
-    pub show_hidden: bool,
-    pub show_path_bar: bool,
-    pub show_preview_pane: bool,
-    pub folders_first: bool,
-    pub undo_label: Option<String>,
-    pub redo_label: Option<String>,
+    /// Its rows; the number of the one that is chosen comes back.
+    pub entries: Vec<GlassMenuEntry>,
+    /// It hangs from a button of the toolbar, and does not open at the pointer.
+    pub below: bool,
     pub glass_dark_mode: bool,
     /// The Dock's whole glass settings and whether Windows is dark, read as the menu opens, so
     /// Finder's menus wear the same glass as the Dock's; `None` keeps `glass_dark_mode` alone.
     pub glass_appearance: Option<(Appearance, bool)>,
-    /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
-    pub active_tags_mask: u8,
-    /// Active sort column for the current folder (used to checkmark "Sort By" submenu).
-    pub sort_column: finder_core::SortColumn,
 }
+
+/// Something the user is asked before it is done, on the Dock's glass.
+#[derive(Debug, Clone)]
+pub struct FinderQuestion {
+    pub title: String,
+    pub body: String,
+    /// The button that goes ahead, which cannot be undone.
+    pub confirm: &'static str,
+    pub cancel: &'static str,
+    /// A third answer, which then has the focus: the one that loses nothing.
+    pub other: Option<&'static str>,
+    pub glass_dark_mode: bool,
+    /// As [`FinderMenuSpec::glass_appearance`].
+    pub glass_appearance: Option<(Appearance, bool)>,
+}
+
+/// A menu of the menu bar: its name, its rows, and what each does by its number, from 1.
+pub type FinderBarMenu = (&'static str, Vec<GlassMenuEntry>, Vec<FinderCommand>);
 
 /// Callback handler implemented by `finder-bin` to drive `FinderWindow` without `unsafe`.
 pub trait FinderWindowHandler {
     fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget;
     fn cursor_shape(&self) -> WinCursor;
     fn on_event(&mut self, window: &mut FinderWindowCtx<'_>, event: FinderWindowEvent);
+    /// The Finder's menus as they are now, for the menu bar.
+    fn menus(&mut self) -> Vec<FinderBarMenu>;
+}
+
+/// The rows of a glass menu as the menu bar takes them.
+fn bar_rows(
+    entries: &[GlassMenuEntry],
+    commands: &[FinderCommand],
+    known: &mut Actions<FinderCommand>,
+) -> Vec<AppMenuRow> {
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        rows.push(match entry {
+            GlassMenuEntry::Separator => AppMenuRow::Separator,
+            GlassMenuEntry::Section { .. } => continue,
+            GlassMenuEntry::Submenu { label, items, .. } => {
+                AppMenuRow::Submenu { label: label.clone(), rows: bar_rows(items, commands, known) }
+            }
+            GlassMenuEntry::Item { id, label, shortcut_text, checked, enabled, .. } => {
+                let Some(command) = (*id as usize).checked_sub(1).and_then(|at| commands.get(at)) else {
+                    continue;
+                };
+                AppMenuRow::Item {
+                    label: label.clone(),
+                    shortcut: shortcut_text.clone(),
+                    checked: *checked,
+                    enabled: *enabled,
+                    run: AppCommand::Command(known.number(command)),
+                }
+            }
+        });
+    }
+    rows
 }
 
 struct PendingFinderMenu {
     anchor: (i32, i32),
-    monitor_rect: ScreenRect,
     placement: AnchorPlacement,
-    dpi_scale: f32,
     spec: FinderMenuSpec,
-    dcomp_ctx: Option<Arc<DCompContext>>,
-    capture: Option<MenuCapture>,
+    glass: MenuGlass,
 }
 
 /// What the menus' glass sees what is behind through, started once for the process
@@ -239,9 +250,11 @@ pub(crate) fn refresh_menu_capture_wallpaper(capture: &MenuCapture) {
 #[derive(Default)]
 struct PendingFinderOps {
     pending_context_menu: Option<PendingFinderMenu>,
+    pending_question: Option<PendingFinderQuestion>,
+    answer: Option<Answer>,
     context_menu_open: bool,
     pending_external_drag: Option<(Vec<PathBuf>, bool)>,
-    completed_menu_result: Option<Option<FinderMenuAction>>,
+    completed_menu_result: Option<Option<u32>>,
     /// Started lazily on first context menu open so apps do not spin up a DWM capture session
     /// or compile menu shaders until a menu is actually opened.
     menu_capture: Option<MenuCapture>,
@@ -287,31 +300,41 @@ impl FinderWindowCtx<'_> {
             return false;
         }
         let anchor = self.app.client_to_screen(local_x, local_y);
-        let monitor_rect = self.app.monitor_rect();
-        let (_, _, dpi_scale) = self.app.client_size_and_dpi();
-        let dcomp_ctx = self.app.ensure_dcomp_ctx();
-        let placement = if spec.is_toolbar_tags_only || spec.is_toolbar_more_only {
+        let glass = self.menu_glass();
+        let placement = if spec.below {
             AnchorPlacement::Below
         } else {
             AnchorPlacement::Cursor
         };
-        let capture = {
-            let mut ops = self.ops.borrow_mut();
-            if ops.menu_capture.is_none() {
-                ops.menu_capture = dcomp_ctx.as_deref().map(start_menu_capture);
-            }
-            ops.menu_capture.clone()
-        };
-        self.ops.borrow_mut().pending_context_menu = Some(PendingFinderMenu {
-            anchor,
-            monitor_rect,
-            placement,
-            dpi_scale,
-            spec,
-            dcomp_ctx,
-            capture,
-        });
+        self.ops.borrow_mut().pending_context_menu =
+            Some(PendingFinderMenu { anchor, placement, spec, glass });
         true
+    }
+
+    /// Asks something over the window, once what it is doing is done; `Answered` says what was
+    /// chosen. False while a menu or another question is open.
+    pub fn queue_question(&mut self, question: FinderQuestion) -> bool {
+        {
+            let ops = self.ops.borrow();
+            if ops.context_menu_open || ops.pending_question.is_some() {
+                return false;
+            }
+        }
+        let glass = self.menu_glass();
+        self.ops.borrow_mut().pending_question = Some(PendingFinderQuestion { question, glass });
+        true
+    }
+
+    /// What a menu or a question of this window needs to be glass, from the display it is on.
+    fn menu_glass(&mut self) -> MenuGlass {
+        let monitor_rect = self.app.monitor_rect();
+        let (_, _, dpi_scale) = self.app.client_size_and_dpi();
+        let dcomp_ctx = self.app.ensure_dcomp_ctx();
+        let mut ops = self.ops.borrow_mut();
+        if ops.menu_capture.is_none() {
+            ops.menu_capture = dcomp_ctx.as_deref().map(start_menu_capture);
+        }
+        MenuGlass { monitor_rect, dpi_scale, dcomp_ctx, capture: ops.menu_capture.clone() }
     }
 }
 
@@ -376,6 +399,7 @@ impl FinderWindow {
         let mut bridge = FinderLoopBridge {
             handler,
             ops: Rc::clone(&self.ops),
+            bar: Actions::default(),
         };
         self.app.run_event_loop(&mut bridge);
     }
@@ -384,6 +408,7 @@ impl FinderWindow {
 struct FinderLoopBridge<'a, H: FinderWindowHandler> {
     handler: &'a mut H,
     ops: Rc<RefCell<PendingFinderOps>>,
+    bar: Actions<FinderCommand>,
 }
 
 impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
@@ -410,6 +435,22 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
         }
     }
 
+    fn menus(&mut self) -> Vec<AppMenu> {
+        let menus = self.handler.menus();
+        menus
+            .into_iter()
+            .map(|(title, entries, commands)| {
+                AppMenu::new(title, bar_rows(&entries, &commands, &mut self.bar))
+            })
+            .collect()
+    }
+
+    fn menu_command(&mut self, window: &mut MakoAppWindow, command: u32) {
+        let Some(command) = self.bar.get(command) else { return };
+        let mut ctx = FinderWindowCtx { app: window, ops: &self.ops };
+        self.handler.on_event(&mut ctx, FinderWindowEvent::BarCommand(command));
+    }
+
     fn take_deferred_modal(&mut self, window: &mut MakoAppWindow) -> Option<ModalTask> {
         // First deliver any finished menu outcome queued by the previous modal continuation.
         let finished_menu = self.ops.borrow_mut().completed_menu_result.take();
@@ -423,6 +464,30 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
                 ops: &self.ops,
             };
             self.handler.on_event(&mut ctx, ev);
+        }
+
+        let answer = self.ops.borrow_mut().answer.take();
+        if let Some(goes_ahead) = answer {
+            let mut ctx = FinderWindowCtx { app: window, ops: &self.ops };
+            self.handler.on_event(&mut ctx, FinderWindowEvent::Answered(goes_ahead));
+        }
+
+        let pending_question = self.ops.borrow_mut().pending_question.take();
+        if let Some(question) = pending_question {
+            self.ops.borrow_mut().context_menu_open = true;
+            window.release_pointer();
+            let ops_done = Rc::clone(&self.ops);
+            return Some(Box::new(move || {
+                let answer = question.show();
+                {
+                    let mut guard = ops_done.borrow_mut();
+                    guard.context_menu_open = false;
+                    guard.answer = Some(answer);
+                }
+                Some(Box::new(|win, handler| {
+                    let _ = handler.take_deferred_modal(win);
+                }))
+            }));
         }
 
         let pending_drag = self.ops.borrow_mut().pending_external_drag.take();
@@ -457,422 +522,20 @@ impl<H: FinderWindowHandler> AppWindowHandler for FinderLoopBridge<'_, H> {
     }
 }
 
-impl PendingFinderMenu {
-    fn show(self) -> Option<FinderMenuAction> {
-        let Self {
-            anchor,
-            monitor_rect,
-            placement,
-            dpi_scale,
-            spec,
-            dcomp_ctx,
-            capture,
-        } = self;
-        let capture = capture.as_ref().and_then(wait_for_menu_capture);
+/// The display a menu opens on and what it is glass with.
+struct MenuGlass {
+    monitor_rect: ScreenRect,
+    dpi_scale: f32,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+    capture: Option<MenuCapture>,
+}
 
-        const ID_OPEN: u32 = 101;
-        const ID_QUICKLOOK: u32 = 102;
-        const ID_NEW_FOLDER: u32 = 103;
-        const ID_CUT: u32 = 104;
-        const ID_COPY: u32 = 105;
-        const ID_PASTE: u32 = 106;
-        const ID_RENAME: u32 = 107;
-        const ID_TRASH: u32 = 108;
-        const ID_DELETE_PERM: u32 = 109;
-        const ID_TERMINAL: u32 = 110;
-        const ID_EXPLORER: u32 = 111;
-        const ID_PROPS: u32 = 112;
-        const ID_HIDDEN: u32 = 114;
-        const ID_FOLDERS_FIRST: u32 = 115;
-        const ID_NEW_TAB: u32 = 116;
-        const ID_PATH_BAR: u32 = 117;
-        const ID_GO_TO_FOLDER: u32 = 118;
-        const ID_OPEN_NEW_TAB: u32 = 119;
-        const ID_COPY_PATH: u32 = 120;
-        const ID_DUPLICATE: u32 = 121;
-        const ID_BATCH_RENAME: u32 = 122;
-        const ID_UNDO: u32 = 123;
-        const ID_REDO: u32 = 124;
-        const ID_PREVIEW_PANE: u32 = 125;
-        const ID_ADD_SIDEBAR: u32 = 126;
-        const ID_REMOVE_SIDEBAR: u32 = 127;
-        const ID_SORT_NAME: u32 = 130;
-        const ID_SORT_DATE_ADDED: u32 = 131;
-        const ID_SORT_DATE_MODIFIED: u32 = 132;
-        const ID_SORT_SIZE: u32 = 133;
-        const ID_SORT_KIND: u32 = 134;
-        const ID_TAG_BASE: u32 = 200;
-
-        let t = finder_strings();
-        // In the order of `active_tags_mask`.
-        let tag_names = [t.red, t.orange, t.yellow, t.green, t.blue, t.purple, t.gray];
-        let build_tag_items = || -> Vec<GlassMenuEntry> {
-            tag_names
-                .iter()
-                .enumerate()
-                .map(|(i, &label)| GlassMenuEntry::Item {
-                    id: ID_TAG_BASE + i as u32,
-                    label: label.to_string(),
-                    icon: GlassMenuIcon::Tag,
-                    shortcut_text: None,
-                    checked: (spec.active_tags_mask & (1 << i)) != 0,
-                    destructive: false,
-                    enabled: true,
-                })
-                .collect()
-        };
-
-        let item = |id: u32,
-                    label: &str,
-                    icon: GlassMenuIcon,
-                    shortcut: Option<&str>,
-                    checked: bool,
-                    destructive: bool| GlassMenuEntry::Item {
-            id,
-            label: label.to_string(),
-            icon,
-            shortcut_text: shortcut.map(str::to_string),
-            checked,
-            destructive,
-            enabled: true,
-        };
-
-        let build_sort_items = || -> Vec<GlassMenuEntry> {
-            use finder_core::SortColumn;
-            vec![
-                item(ID_SORT_NAME, t.name, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Name, false),
-                item(ID_SORT_DATE_ADDED, t.date_added, GlassMenuIcon::None, None, spec.sort_column == SortColumn::DateAdded, false),
-                item(ID_SORT_DATE_MODIFIED, t.date_modified, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Modified, false),
-                item(ID_SORT_SIZE, t.size, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Size, false),
-                item(ID_SORT_KIND, t.kind, GlassMenuIcon::None, None, spec.sort_column == SortColumn::Kind, false),
-            ]
-        };
-
-        let mut entries = Vec::with_capacity(16);
-        if spec.is_toolbar_tags_only {
-            entries.extend(build_tag_items());
-        } else if spec.is_sidebar_favorite_menu {
-            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
-            entries.push(item(
-                ID_OPEN_NEW_TAB,
-                t.open_in_new_tab,
-                GlassMenuIcon::NewTab,
-                None,
-                false,
-                false,
-            ));
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(
-                ID_REMOVE_SIDEBAR,
-                t.remove_from_sidebar,
-                GlassMenuIcon::Unpin,
-                None,
-                false,
-                false,
-            ));
-        } else if spec.is_path_bar_menu {
-            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
-            entries.push(item(
-                ID_OPEN_NEW_TAB,
-                t.open_in_new_tab,
-                GlassMenuIcon::NewTab,
-                None,
-                false,
-                false,
-            ));
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(
-                ID_COPY_PATH,
-                t.copy_path,
-                GlassMenuIcon::Copy,
-                Some("Ctrl+Alt+C"),
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_TERMINAL,
-                t.open_in_terminal,
-                GlassMenuIcon::Terminal,
-                None,
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_EXPLORER,
-                t.reveal_in_explorer,
-                GlassMenuIcon::Reveal,
-                None,
-                false,
-                false,
-            ));
-        } else if spec.is_toolbar_more_only {
-            entries.push(item(ID_NEW_TAB, t.new_tab, GlassMenuIcon::NewTab, Some("Ctrl+T"), false, false));
-            entries.push(item(
-                ID_GO_TO_FOLDER,
-                t.go_to_folder,
-                GlassMenuIcon::Open,
-                Some("Ctrl+Shift+G"),
-                false,
-                false,
-            ));
-            if spec.can_create_folder {
-                entries.push(item(
-                    ID_NEW_FOLDER,
-                    t.new_folder,
-                    GlassMenuIcon::NewFolder,
-                    Some("Ctrl+Shift+N"),
-                    false,
-                    false,
-                ));
-            }
-            if spec.undo_label.is_some() || spec.redo_label.is_some() {
-                entries.push(GlassMenuEntry::Separator);
-                if let Some(ref lbl) = spec.undo_label {
-                    entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Undo, Some("Ctrl+Z"), false, false));
-                }
-                if let Some(ref lbl) = spec.redo_label {
-                    entries.push(item(ID_REDO, lbl, GlassMenuIcon::Redo, Some("Ctrl+Y"), false, false));
-                }
-            }
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(GlassMenuEntry::Submenu {
-                label: t.sort_by.to_string(),
-                icon: GlassMenuIcon::None,
-                items: build_sort_items(),
-            });
-            entries.push(item(
-                ID_PATH_BAR,
-                t.show_path_bar,
-                GlassMenuIcon::Folder,
-                Some("Ctrl+Shift+P"),
-                spec.show_path_bar,
-                false,
-            ));
-            entries.push(item(
-                ID_PREVIEW_PANE,
-                t.show_preview,
-                GlassMenuIcon::QuickLook,
-                Some("Ctrl+Shift+I"),
-                spec.show_preview_pane,
-                false,
-            ));
-            entries.push(item(
-                ID_FOLDERS_FIRST,
-                t.folders_on_top,
-                GlassMenuIcon::Folder,
-                None,
-                spec.folders_first,
-                false,
-            ));
-            entries.push(item(
-                ID_HIDDEN,
-                t.show_hidden,
-                GlassMenuIcon::QuickLook,
-                Some("Ctrl+H"),
-                spec.show_hidden,
-                false,
-            ));
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(
-                ID_TERMINAL,
-                t.open_in_terminal,
-                GlassMenuIcon::Terminal,
-                None,
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_EXPLORER,
-                t.reveal_in_explorer,
-                GlassMenuIcon::Reveal,
-                None,
-                false,
-                false,
-            ));
-        } else if spec.is_item_menu {
-            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, Some("Enter"), false, false));
-            if spec.is_single_item {
-                entries.push(item(
-                    ID_QUICKLOOK,
-                    t.quick_look,
-                    GlassMenuIcon::QuickLook,
-                    Some(ui_strings(active_language()).key_space),
-                    false,
-                    false,
-                ));
-            }
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(ID_CUT, t.cut, GlassMenuIcon::Cut, Some("Ctrl+X"), false, false));
-            entries.push(item(ID_COPY, t.copy, GlassMenuIcon::Copy, Some("Ctrl+C"), false, false));
-            entries.push(item(
-                ID_COPY_PATH,
-                t.copy_path,
-                GlassMenuIcon::Copy,
-                Some("Ctrl+Alt+C"),
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_DUPLICATE,
-                t.duplicate,
-                GlassMenuIcon::Copy,
-                Some("Ctrl+D"),
-                false,
-                false,
-            ));
-            if spec.can_paste {
-                entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
-            }
-            if spec.is_single_item {
-                entries.push(item(ID_RENAME, t.rename, GlassMenuIcon::Rename, Some("F2"), false, false));
-            } else if spec.selected_count >= 2 {
-                let lbl = fill(t.batch_rename_menu, &[&spec.selected_count]);
-                entries.push(item(
-                    ID_BATCH_RENAME,
-                    &lbl,
-                    GlassMenuIcon::Rename,
-                    Some("F2"),
-                    false,
-                    false,
-                ));
-            }
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(GlassMenuEntry::Submenu {
-                label: t.tags.to_string(),
-                icon: GlassMenuIcon::Tag,
-                items: build_tag_items(),
-            });
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(
-                ID_TERMINAL,
-                t.open_in_terminal,
-                GlassMenuIcon::Terminal,
-                None,
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_EXPLORER,
-                t.reveal_in_explorer,
-                GlassMenuIcon::Reveal,
-                None,
-                false,
-                false,
-            ));
-            if spec.is_single_dir {
-                if spec.is_pinned_favorite {
-                    entries.push(item(
-                        ID_REMOVE_SIDEBAR,
-                        t.remove_from_sidebar,
-                        GlassMenuIcon::Unpin,
-                        None,
-                        false,
-                        false,
-                    ));
-                } else {
-                    entries.push(item(
-                        ID_ADD_SIDEBAR,
-                        t.add_to_sidebar,
-                        GlassMenuIcon::Folder,
-                        None,
-                        false,
-                        false,
-                    ));
-                }
-            }
-            if spec.is_single_item {
-                entries.push(item(
-                    ID_PROPS,
-                    t.get_info,
-                    GlassMenuIcon::Info,
-                    None,
-                    false,
-                    false,
-                ));
-            }
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(item(
-                ID_TRASH,
-                t.move_to_trash,
-                GlassMenuIcon::Trash,
-                Some("Del"),
-                false,
-                true,
-            ));
-            entries.push(item(
-                ID_DELETE_PERM,
-                t.delete_permanently,
-                GlassMenuIcon::Delete,
-                Some("Shift+Del"),
-                false,
-                true,
-            ));
-        } else {
-            if spec.can_create_folder {
-                entries.push(item(
-                    ID_NEW_FOLDER,
-                    t.new_folder,
-                    GlassMenuIcon::NewFolder,
-                    Some("Ctrl+Shift+N"),
-                    false,
-                    false,
-                ));
-            }
-            if spec.can_paste {
-                entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
-            }
-            if let Some(ref lbl) = spec.undo_label {
-                entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Undo, Some("Ctrl+Z"), false, false));
-            }
-            if let Some(ref lbl) = spec.redo_label {
-                entries.push(item(ID_REDO, lbl, GlassMenuIcon::Redo, Some("Ctrl+Y"), false, false));
-            }
-            if !entries.is_empty() {
-                entries.push(GlassMenuEntry::Separator);
-            }
-            entries.push(item(
-                ID_TERMINAL,
-                t.open_in_terminal,
-                GlassMenuIcon::Terminal,
-                None,
-                false,
-                false,
-            ));
-            entries.push(item(
-                ID_EXPLORER,
-                t.reveal_in_explorer,
-                GlassMenuIcon::Reveal,
-                None,
-                false,
-                false,
-            ));
-            entries.push(GlassMenuEntry::Separator);
-            entries.push(GlassMenuEntry::Submenu {
-                label: t.sort_by.to_string(),
-                icon: GlassMenuIcon::None,
-                items: build_sort_items(),
-            });
-            entries.push(item(
-                ID_HIDDEN,
-                t.show_hidden,
-                GlassMenuIcon::QuickLook,
-                Some("Ctrl+H"),
-                spec.show_hidden,
-                false,
-            ));
-        }
-
-        let theme = match spec.glass_appearance {
-            Some((appearance, os_dark)) => DockTheme::from_mode(appearance.glass_mode(os_dark))
-                .with_appearance(appearance, os_dark),
-            None => DockTheme::from_mode(if spec.glass_dark_mode {
-                DockThemeMode::Dark
-            } else {
-                DockThemeMode::Light
-            }),
-        };
+impl MenuGlass {
+    /// Has `show` open something on this glass.
+    fn with<T>(self, show: impl FnOnce(ScreenRect, f32, GlassBackdropContext<'_>) -> T) -> T {
+        let capture = self.capture.as_ref().and_then(wait_for_menu_capture);
         let backdrop = GlassBackdropContext {
-            dcomp_ctx: dcomp_ctx.as_deref(),
+            dcomp_ctx: self.dcomp_ctx.as_deref(),
             // The Dock's own glass, as every other menu; the system's blur until that is there.
             capture_source: capture.as_ref(),
             host_backdrop: None,
@@ -881,52 +544,55 @@ impl PendingFinderMenu {
             hands_back_foreground: false,
             instant_open: false,
         };
+        show(self.monitor_rect, self.dpi_scale, backdrop)
+    }
+}
 
-        let cmd = show_glass_menu(
-            anchor,
-            monitor_rect,
-            placement,
-            &theme,
-            dpi_scale,
-            &entries,
-            backdrop,
-        )?;
-        match cmd {
-            ID_OPEN => Some(FinderMenuAction::Open),
-            ID_OPEN_NEW_TAB => Some(FinderMenuAction::OpenInNewTab),
-            ID_QUICKLOOK => Some(FinderMenuAction::QuickLook),
-            ID_NEW_FOLDER => Some(FinderMenuAction::NewFolder),
-            ID_CUT => Some(FinderMenuAction::Cut),
-            ID_COPY => Some(FinderMenuAction::Copy),
-            ID_COPY_PATH => Some(FinderMenuAction::CopyPath),
-            ID_DUPLICATE => Some(FinderMenuAction::Duplicate),
-            ID_PASTE => Some(FinderMenuAction::Paste),
-            ID_RENAME => Some(FinderMenuAction::Rename),
-            ID_BATCH_RENAME => Some(FinderMenuAction::BatchRename),
-            ID_UNDO => Some(FinderMenuAction::Undo),
-            ID_REDO => Some(FinderMenuAction::Redo),
-            ID_TRASH => Some(FinderMenuAction::Trash),
-            ID_DELETE_PERM => Some(FinderMenuAction::DeletePermanent),
-            ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),
-            ID_EXPLORER => Some(FinderMenuAction::RevealInExplorer),
-            ID_PROPS => Some(FinderMenuAction::Properties),
-            ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
-            ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
-            ID_PATH_BAR => Some(FinderMenuAction::TogglePathBar),
-            ID_PREVIEW_PANE => Some(FinderMenuAction::TogglePreviewPane),
-            ID_ADD_SIDEBAR => Some(FinderMenuAction::AddToSidebar),
-            ID_REMOVE_SIDEBAR => Some(FinderMenuAction::RemoveFromSidebar),
-            ID_GO_TO_FOLDER => Some(FinderMenuAction::GoToFolder),
-            ID_NEW_TAB => Some(FinderMenuAction::NewTab),
-            ID_SORT_NAME => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Name)),
-            ID_SORT_DATE_ADDED => Some(FinderMenuAction::SortBy(finder_core::SortColumn::DateAdded)),
-            ID_SORT_DATE_MODIFIED => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Modified)),
-            ID_SORT_SIZE => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Size)),
-            ID_SORT_KIND => Some(FinderMenuAction::SortBy(finder_core::SortColumn::Kind)),
-            id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
-                Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
+fn menu_theme(dark: bool, appearance: Option<(Appearance, bool)>) -> DockTheme {
+    match appearance {
+        Some((appearance, os_dark)) => DockTheme::from_mode(appearance.glass_mode(os_dark))
+            .with_appearance(appearance, os_dark),
+        None => DockTheme::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light }),
+    }
+}
+
+struct PendingFinderQuestion {
+    question: FinderQuestion,
+    glass: MenuGlass,
+}
+
+impl PendingFinderQuestion {
+    fn show(self) -> Answer {
+        let Self { question, glass } = self;
+        let theme = menu_theme(question.glass_dark_mode, question.glass_appearance);
+        glass.with(|monitor_rect, dpi_scale, backdrop| {
+            if let Some(other) = question.other {
+                let labels = [question.confirm, question.cancel, other];
+                let words = (question.title.as_str(), question.body.as_str());
+                return show_choice_dialog(monitor_rect, &theme, dpi_scale, words, labels, backdrop);
             }
-            _ => None,
-        }
+            let goes_ahead = crate::glass_panels::show_confirm_dialog(
+                monitor_rect,
+                &theme,
+                dpi_scale,
+                &question.title,
+                &question.body,
+                question.confirm,
+                question.cancel,
+                true,
+                backdrop,
+            );
+            if goes_ahead { Answer::Yes } else { Answer::No }
+        })
+    }
+}
+
+impl PendingFinderMenu {
+    fn show(self) -> Option<u32> {
+        let Self { anchor, placement, spec, glass } = self;
+        let theme = menu_theme(spec.glass_dark_mode, spec.glass_appearance);
+        glass.with(|monitor_rect, dpi_scale, backdrop| {
+            show_glass_menu(anchor, monitor_rect, placement, &theme, dpi_scale, &spec.entries, backdrop)
+        })
     }
 }

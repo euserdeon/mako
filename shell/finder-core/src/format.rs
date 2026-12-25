@@ -126,9 +126,33 @@ pub fn format_status_bar(total_items: usize, selected_count: usize, free_bytes: 
     }
 }
 
+/// The most letters `short_name` leaves.
+pub const SHORT_NAME: usize = 36;
+
+/// `name` with its middle left out where it is too long for a sentence: its start and its extension
+/// are what tell it.
+pub fn short_name(name: &str) -> String {
+    let letters: Vec<char> = name.chars().collect();
+    if letters.len() <= SHORT_NAME {
+        return name.to_string();
+    }
+    let end = SHORT_NAME / 3;
+    let start: String = letters[..SHORT_NAME - end - 1].iter().collect();
+    let end: String = letters[letters.len() - end..].iter().collect();
+    format!("{}\u{2026}{}", start.trim_end(), end.trim_start())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_keeps_its_start_and_its_extension() {
+        assert_eq!(short_name("Relatório.pdf"), "Relatório.pdf");
+        let long = short_name(&format!("Relatório {} final.pdf", "muito ".repeat(20)));
+        assert!(long.starts_with("Relatório muito") && long.ends_with("final.pdf"), "{long}");
+        assert!(long.chars().count() <= SHORT_NAME);
+    }
     use shell_core::i18n::{Language, with_language};
 
     #[test]

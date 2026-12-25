@@ -9,7 +9,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use desktop_ui::items::DiskKind;
 use desktop_ui::scene::{IconNeed, IconWant, count_of_items};
 use desktop_ui::{DesktopItem, ItemKey, RawItem, merge};
 use finder_core::{
@@ -18,19 +17,20 @@ use finder_core::{
 use finder_render::{frame_image_thumbnail, frame_pdf_thumbnail};
 use shell_core::IconBitmap;
 use shell_core::i18n::{desktop_strings, fill, finder_strings};
-use shell_ports::{DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
+use shell_ports::{DiskKind, DiskState, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MoveFileExW,
 };
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, SHFILEINFOW, SHFILEOPSTRUCTW,
+    FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, SHFILEINFOW, SHFILEOPSTRUCTW,
     SHFileOperationW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
 use super::keep_alive::Deed;
+use crate::transfer::{Outcome, Transfer};
 use crate::finder_fs::{Win32FileIconProvider, Win32Filesystem};
 use crate::recycle_bin::encode_shfileop_paths;
 use crate::tracker::ComStaGuard;
@@ -179,7 +179,7 @@ impl Files {
     }
 
     pub(super) fn trash(&self, paths: Vec<PathBuf>) {
-        self.act(move |_| trash(&paths));
+        self.act(move |doer| doer.trash(paths));
     }
 
     pub(super) fn delete_for_good(&self, paths: Vec<PathBuf>) {
@@ -238,18 +238,7 @@ impl Files {
     pub(super) fn eject(&self, roots: Vec<PathBuf>) {
         self.act(move |doer| {
             for root in &roots {
-                super::shell_open::eject(root);
-            }
-            // Windows takes a moment, and says nothing when a program holds the disk.
-            for root in &roots {
-                let gone = (0..24).any(|_| {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    !root.exists()
-                });
-                if !gone {
-                    let name = volume_name(root);
-                    return Err(fill(desktop_strings().could_not_eject, &[&name]));
-                }
+                crate::disks::eject(root, &volume_name(root))?;
             }
             doer.teller.tell(News::LookAgain);
             Ok(())
@@ -339,11 +328,11 @@ fn disks() -> Vec<(FileEntry, DiskKind)> {
         .list_drives()
         .unwrap_or_default()
         .iter()
-        .filter_map(|volume| {
-            let kind = super::shell_open::disk_kind(&volume.root_path, volume.is_network)?;
+        .filter(|volume| volume.state == DiskState::Ready)
+        .map(|volume| {
             let mut entry = FileEntry::from_drive(volume);
             entry.name = disk_name(volume);
-            Some((entry, kind))
+            (entry, volume.kind)
         })
         .collect()
 }
@@ -451,6 +440,16 @@ impl Doer {
             .tell(News::Renamed(from.to_path_buf(), to.to_path_buf()));
     }
 
+    /// To the Recycle Bin, and remembers the ones that went, also when not all did.
+    fn trash(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let done = trash(&paths);
+        let gone: Vec<PathBuf> = paths.into_iter().filter(|path| path.symlink_metadata().is_err()).collect();
+        if !gone.is_empty() {
+            self.remember(UndoAction::Trash { paths: gone });
+        }
+        done
+    }
+
     fn rename(&self, from: &Path, to: &str) -> Result<(), String> {
         let new = rename(from, to)?;
         self.moved(from, &new);
@@ -480,6 +479,10 @@ impl Doer {
 
     /// Moves `paths` into `folder`, and remembers the ones that went, also when not all did.
     fn move_into(&self, paths: &[PathBuf], folder: &Path) -> Result<(), String> {
+        if crate::transfer::taken(paths, folder).is_empty() {
+            return self.carry(paths, folder, true);
+        }
+        // Windows asks about the names that are taken.
         let plan = plan_moves(paths, folder);
         let done = file_op(FO_MOVE, paths, Some(folder), FOF_NOCONFIRMMKDIR);
         let pairs: Vec<_> = plan
@@ -536,12 +539,19 @@ impl Doer {
             }
             return self.move_into(&paths, &self.folder);
         }
-        file_op(
-            FO_COPY,
-            paths,
-            Some(&self.folder),
-            FOF_RENAMEONCOLLISION | FOF_NOCONFIRMMKDIR,
-        )
+        self.carry(paths, &self.folder, false)
+    }
+
+    /// Copies or moves with a window that says how far it is, and remembers what went.
+    fn carry(&self, paths: &[PathBuf], folder: &Path, moves: bool) -> Result<(), String> {
+        let order = Transfer { from: paths.to_vec(), into: folder.to_path_buf(), moves, keep_both: true, asked_in: None };
+        let Outcome { pairs, failed } = order.carry();
+        if !pairs.is_empty() {
+            self.remember(if moves { UndoAction::Move { pairs } } else { UndoAction::Copy { pairs } });
+        }
+        let t = finder_strings();
+        let text = if moves { t.move_failed } else { t.copy_failed };
+        failed.map_or(Ok(()), |why| Err(fill(text, &[&why])))
     }
 
     fn undo(&self, redo: bool) -> Result<(), String> {
@@ -601,7 +611,7 @@ impl Doer {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 fill(desktop_strings().folder_in_use, &[&name])
             }),
-            UndoAction::Duplicate { pairs } if again => {
+            UndoAction::Duplicate { pairs } | UndoAction::Copy { pairs } if again => {
                 for (from, copy) in pairs {
                     if !copy.exists() {
                         copy_as(from, copy)?;
@@ -609,10 +619,12 @@ impl Doer {
                 }
                 Ok(())
             }
-            UndoAction::Duplicate { pairs } => {
+            UndoAction::Duplicate { pairs } | UndoAction::Copy { pairs } => {
                 let copies: Vec<PathBuf> = pairs.iter().map(|(_, copy)| copy.clone()).collect();
                 trash(&copies)
             }
+            UndoAction::Trash { paths } if again => trash(paths),
+            UndoAction::Trash { paths } => crate::trash::put_back_from(paths).map(drop),
         }
     }
 
@@ -632,7 +644,7 @@ impl Doer {
     }
 }
 
-fn taken(path: &Path) -> String {
+pub(crate) fn taken(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     fill(desktop_strings().name_taken, &[&name])
 }
@@ -658,7 +670,7 @@ fn plan_moves(paths: &[PathBuf], folder: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// Has an open Finder window read the tags again.
-fn tell_finder() {
+pub(crate) fn tell_finder() {
     let _ = shell_ipc::send_dock_message(
         &shell_ipc::default_pipe_name(),
         &shell_ipc::DockMessage::Refresh,
@@ -666,7 +678,7 @@ fn tell_finder() {
 }
 
 /// A name nothing in `folder` has: `name`, `name 2`, `name 3`…
-fn free_name(folder: &Path, name: &str, extension: &str) -> PathBuf {
+pub(crate) fn free_name(folder: &Path, name: &str, extension: &str) -> PathBuf {
     let first = folder.join(format!("{name}{extension}"));
     if !first.exists() {
         return first;
@@ -687,7 +699,7 @@ pub(super) fn rename(from: &Path, name: &str) -> Result<PathBuf, String> {
 /// Renames a file on its disk, and refuses when anything has the name already, whatever comes
 /// between a look and the deed: `std::fs::rename` would replace it. Another letter case of its
 /// own name is no other file.
-fn give_name(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn give_name(from: &Path, to: &Path) -> Result<(), String> {
     let (old, new) = (HSTRING::from(from.as_os_str()), HSTRING::from(to.as_os_str()));
     // SAFETY: Both strings outlive the call.
     let done = unsafe { MoveFileExW(&old, &new, MOVE_FILE_FLAGS(0)) };
@@ -721,7 +733,8 @@ fn copy_as(from: &Path, to: &Path) -> Result<(), String> {
     )
 }
 
-fn move_as(from: &Path, to: &Path) -> Result<(), String> {
+/// Moves `from` to the new name `to`, which nothing has, to another disk too.
+pub(crate) fn move_as(from: &Path, to: &Path) -> Result<(), String> {
     file_op(
         FO_MOVE,
         std::slice::from_ref(&from.to_path_buf()),
@@ -759,19 +772,55 @@ fn file_op(
     }
 }
 
-/// Makes a ZIP with the `tar` that comes with Windows, which no other program has to be there
-/// for. The names inside are in UTF-8.
-pub(super) fn compress(paths: &[PathBuf], archive: &Path) -> Result<(), String> {
+/// The `tar` that comes with Windows, with no window of its own.
+fn tar() -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let tar = std::env::var_os("SystemRoot")
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join(r"System32\tar.exe");
     let mut command = std::process::Command::new(tar);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Opens an archive next to it: in a folder with its name, or alone when it has one thing only,
+/// as on macOS. Returns what came out of it.
+pub(crate) fn extract(archive: &Path) -> Result<PathBuf, String> {
+    let beside = archive.parent().unwrap_or(archive);
+    let name = archive.file_stem().unwrap_or_default().to_string_lossy();
+    let folder = free_name(beside, name.trim_end_matches(".tar"), "");
+    std::fs::create_dir(&folder).map_err(|why| why.to_string())?;
+    // `tar` itself takes nothing out of `folder`: no absolute paths and no `..`.
+    let done = tar().arg("-x").arg("-f").arg(archive).arg("-C").arg(&folder).output();
+    let why = match done {
+        Ok(done) if done.status.success() => None,
+        Ok(done) => Some(String::from_utf8_lossy(&done.stderr).lines().next().unwrap_or_default().to_string()),
+        Err(why) => Some(why.to_string()),
+    };
+    if let Some(why) = why {
+        // Made just now, with nothing but what came out of a broken archive in it.
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(why);
+    }
+    let mut inside = std::fs::read_dir(&folder).map_err(|why| why.to_string())?.flatten();
+    if let (Some(only), None) = (inside.next(), inside.next()) {
+        let alone = beside.join(only.file_name());
+        if !alone.exists() && std::fs::rename(only.path(), &alone).is_ok() {
+            let _ = std::fs::remove_dir(&folder);
+            return Ok(alone);
+        }
+    }
+    Ok(folder)
+}
+
+/// Makes a ZIP with the `tar` that comes with Windows, which no other program has to be there
+/// for. The names inside are in UTF-8.
+pub(crate) fn compress(paths: &[PathBuf], archive: &Path) -> Result<(), String> {
+    let mut command = tar();
     command
         .args(["--format", "zip", "--options", "zip:hdrcharset=UTF-8", "-c", "-f"])
-        .arg(archive)
-        .creation_flags(CREATE_NO_WINDOW);
+        .arg(archive);
     for path in paths {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             continue;

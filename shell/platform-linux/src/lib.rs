@@ -104,6 +104,11 @@ impl FilesystemPort for LinuxPlatformStub {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(modified_unix_secs, |d| d.as_secs() as i64);
+            let accessed_unix_secs = meta
+                .accessed()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
             let extension = if is_dir {
                 String::new()
             } else {
@@ -122,6 +127,7 @@ impl FilesystemPort for LinuxPlatformStub {
                 size_bytes: if is_dir { 0 } else { meta.len() },
                 modified_unix_secs,
                 created_unix_secs,
+                accessed_unix_secs,
                 extension,
             });
         }
@@ -135,8 +141,7 @@ impl FilesystemPort for LinuxPlatformStub {
             display_name: "Root (/)".to_string(),
             total_bytes: 0,
             free_bytes: 0,
-            is_removable: false,
-            is_network: false,
+            ..DriveVolume::default()
         }])
     }
 

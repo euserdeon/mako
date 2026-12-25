@@ -39,6 +39,18 @@ pub mod default_apps;
 #[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
+pub mod shell_files;
+#[cfg(windows)]
+pub mod disks;
+#[cfg(windows)]
+pub mod trash;
+#[cfg(windows)]
+pub mod file_info;
+#[cfg(windows)]
+pub mod quick_actions;
+#[cfg(windows)]
+pub mod transfer;
+#[cfg(windows)]
 mod display_clock;
 #[cfg(all(test, windows))]
 mod pace_live_tests;
@@ -263,7 +275,7 @@ pub use finder_ipc::{
 pub use finder_shell_window::FinderShellWindow;
 #[cfg(windows)]
 pub use finder_window::{
-    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
+    FinderBarMenu, FinderMenuSpec, FinderQuestion, FinderWakeHandle, FinderWindow, FinderWindowCtx,
     FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
 };
 #[cfg(windows)]
@@ -272,7 +284,7 @@ pub use glass_menu::{
     show_glass_context_menu, show_glass_menu, show_glass_menu_with_scrub,
 };
 #[cfg(windows)]
-pub use glass_panels::{PanelOutcome, prepare_emoji_picker, show_stack_panel};
+pub use glass_panels::{Answer, PanelOutcome, prepare_emoji_picker, show_stack_panel};
 #[cfg(windows)]
 pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,

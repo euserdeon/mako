@@ -68,6 +68,10 @@ fn shapes(kind: SidebarIconKind) -> &'static [Shape] {
             ),
             Path("M3 10.6h18"),
         ],
+        SidebarIconKind::SmartFolder => &[
+            Circle(10.4, 10.4, 6.6),
+            Path("M15.3 15.3L20.4 20.4"),
+        ],
         SidebarIconKind::Downloads => {
             &[Circle(12.0, 12.0, 8.5), Path("M12 7.4v8.8M8.7 12.9l3.3 3.3 3.3-3.3")]
         }
@@ -97,6 +101,29 @@ fn shapes(kind: SidebarIconKind) -> &'static [Shape] {
             ),
             Path("M3.4 13.4h17.2"),
             Dot(17.2, 16.1, 1.0),
+        ],
+        SidebarIconKind::ExternalDrive => &[
+            Rect(5.2, 3.0, 13.6, 18.0, 2.6),
+            Path("M5.2 15.8h13.6"),
+            Dot(15.4, 18.4, 1.0),
+        ],
+        SidebarIconKind::OpticalDrive => &[Circle(12.0, 12.0, 9.0), Circle(12.0, 12.0, 2.8), Dot(12.0, 12.0, 1.2)],
+        SidebarIconKind::Server => &[
+            Rect(3.4, 4.0, 17.2, 7.0, 2.2),
+            Rect(3.4, 13.0, 17.2, 7.0, 2.2),
+            Dot(7.2, 7.5, 1.0),
+            Dot(7.2, 16.5, 1.0),
+        ],
+        SidebarIconKind::Trash => &[
+            Path("M4 6.4h16"),
+            Path("M9 6.2V4.9A1.7 1.7 0 0 1 10.7 3.2h2.6A1.7 1.7 0 0 1 15 4.9v1.3"),
+            Path("M5.8 6.6l.9 12.1a2.2 2.2 0 0 0 2.2 2.1h6.2a2.2 2.2 0 0 0 2.2-2.1l.9-12.1"),
+            Path("M10 10.4v6.4M14 10.4v6.4"),
+        ],
+        SidebarIconKind::Eject => &[
+            Path("M12 4.6l8 9.2H4z"),
+            Solid(&[Path("M12 4.6l8 9.2H4z")]),
+            Path("M4 19.2h16"),
         ],
         SidebarIconKind::OneDrive => &[Path(
             "M7.4 18.4h9.8a3.8 3.8 0 0 0 .7-7.5A6 6 0 0 0 6.6 9.8a4.4 4.4 0 0 0 .8 8.6z",
@@ -393,12 +420,13 @@ mod tests {
     use super::*;
     use finder_core::TagColor;
 
-    const KINDS: [SidebarIconKind; 14] = [
+    const KINDS: [SidebarIconKind; 20] = [
         SidebarIconKind::Recents,
         SidebarIconKind::Applications,
         SidebarIconKind::Desktop,
         SidebarIconKind::Documents,
         SidebarIconKind::Folder,
+        SidebarIconKind::SmartFolder,
         SidebarIconKind::Downloads,
         SidebarIconKind::Pictures,
         SidebarIconKind::Music,
@@ -407,6 +435,11 @@ mod tests {
         SidebarIconKind::OneDrive,
         SidebarIconKind::ThisPc,
         SidebarIconKind::Drive,
+        SidebarIconKind::ExternalDrive,
+        SidebarIconKind::OpticalDrive,
+        SidebarIconKind::Server,
+        SidebarIconKind::Trash,
+        SidebarIconKind::Eject,
         SidebarIconKind::TagDot(TagColor::Blue),
     ];
     /// The sidebar's icons at 100%, 125%, 150% and 200%.

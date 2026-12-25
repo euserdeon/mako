@@ -6,6 +6,7 @@
 //! - Region-clipped dirty-rect compositing for `< 0.5 ms` hover/selection repaints
 
 pub mod chrome;
+mod disk_art;
 pub mod finder_renderer;
 pub mod icon_cache;
 pub mod icons;

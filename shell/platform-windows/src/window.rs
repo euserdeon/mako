@@ -643,7 +643,7 @@ impl DwmVsyncPacer {
         self.shared.pending.store(false, Ordering::Release);
     }
 
-    fn last_tick(&self) -> Option<TickClock> {
+    pub(crate) fn last_tick(&self) -> Option<TickClock> {
         self.shared.ticked.lock().ok().and_then(|ticked| *ticked)
     }
 }

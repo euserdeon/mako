@@ -7,25 +7,15 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use desktop_ui::items::DiskKind;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, IWICImagingFactory,
     WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-    GetVolumeInformationW, OPEN_EXISTING,
-};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx,
     IDataObject,
-    IPersistFile,
-};
-use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::Ioctl::{
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     ASSOC_FILTER_RECOMMENDED, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW,
@@ -73,7 +63,7 @@ pub(super) fn shared_desktop() -> Option<PathBuf> {
 // Opening.
 
 /// Runs a verb of the shell's on a path. Returns whether the shell took it.
-fn run_verb(path: &Path, verb: PCWSTR) -> bool {
+pub(crate) fn run_verb(path: &Path, verb: PCWSTR) -> bool {
     let file = wide(path);
     let folder = path.parent().map(wide).unwrap_or_default();
     let mut info = SHELLEXECUTEINFOW {
@@ -120,7 +110,7 @@ pub(super) fn open_folder(path: &Path, use_finder: bool) {
 }
 
 /// The programs that open files like this one, by name, the usual one first.
-pub(super) fn programs(path: &Path) -> Vec<String> {
+pub(crate) fn programs(path: &Path) -> Vec<String> {
     let mut names: Vec<String> = usual_program(path).into_iter().collect();
     for handler in handlers(path) {
         if let Some(name) = name_of(&handler)
@@ -193,7 +183,7 @@ fn name_of(handler: &IAssocHandler) -> Option<String> {
 }
 
 /// Opens `paths` with the program called `name` in [`programs`].
-pub(super) fn open_with(paths: &[PathBuf], name: &str) {
+pub(crate) fn open_with(paths: &[PathBuf], name: &str) {
     let Some(first) = paths.first() else {
         return;
     };
@@ -213,7 +203,7 @@ pub(super) fn open_with(paths: &[PathBuf], name: &str) {
 }
 
 /// Windows' own list of every program.
-pub(super) fn open_with_other(path: &Path) {
+pub(crate) fn open_with_other(path: &Path) {
     let file = wide(path);
     let info = OPENASINFO {
         pcszFile: PCWSTR(file.as_ptr()),
@@ -225,7 +215,7 @@ pub(super) fn open_with_other(path: &Path) {
 }
 
 /// Writes a shortcut to `to` at `link`.
-pub(super) fn make_shortcut(to: &Path, link: &Path) -> WinResult<()> {
+pub(crate) fn make_shortcut(to: &Path, link: &Path) -> WinResult<()> {
     // SAFETY: The shell's own object, used on this COM thread; the strings outlive the calls.
     unsafe {
         let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -236,6 +226,19 @@ pub(super) fn make_shortcut(to: &Path, link: &Path) -> WinResult<()> {
         let file: IPersistFile = shortcut.cast()?;
         file.Save(&wide(link), true)
     }
+}
+
+/// What the shortcut `link` opens.
+pub(crate) fn original_of(link: &Path) -> Option<PathBuf> {
+    let mut found = [0u16; 1024];
+    // SAFETY: The shell's own object, used on this COM thread; `found` outlives the calls.
+    unsafe {
+        let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        shortcut.cast::<IPersistFile>().ok()?.Load(&wide(link), STGM_READ).ok()?;
+        shortcut.GetPath(&mut found, std::ptr::null_mut(), 0).ok()?;
+    }
+    let length = found.iter().position(|&unit| unit == 0)?;
+    (length > 0).then(|| PathBuf::from(String::from_utf16_lossy(&found[..length])))
 }
 
 /// Shows the desktop, or brings the windows back, as Win+D does.
@@ -263,92 +266,6 @@ pub(super) fn ask_to_shut_down() {
         ) {
             let _ = shell.ShutdownWindows();
         }
-    }
-}
-
-// Disks.
-
-pub(super) fn eject(root: &Path) {
-    run_verb(root, w!("eject"));
-}
-
-/// What kind of disk is at `root`. `None` when there is nothing to show: a drive without a disc
-/// or a card in it.
-pub(super) fn disk_kind(root: &Path, network: bool) -> Option<DiskKind> {
-    /// From `winbase.h`.
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    const DRIVE_CDROM: u32 = 5;
-    if network {
-        return Some(DiskKind::Server);
-    }
-    let name = wide(root);
-    // SAFETY: Reads what kind of drive it is, and whether something is in it.
-    let (kind, ready) = unsafe {
-        (
-            GetDriveTypeW(&name),
-            GetVolumeInformationW(&name, None, None, None, None, None).is_ok(),
-        )
-    };
-    if !ready {
-        return None;
-    }
-    match kind {
-        DRIVE_CDROM => Some(DiskKind::Optical),
-        DRIVE_REMOVABLE => Some(DiskKind::External),
-        // Windows calls an external disk "fixed" as well: its cable tells them apart.
-        DRIVE_FIXED if is_plugged_in(root) => Some(DiskKind::External),
-        DRIVE_FIXED => Some(DiskKind::Hard),
-        _ => None,
-    }
-}
-
-/// Whether the disk is on USB or another cable that is pulled out.
-fn is_plugged_in(root: &Path) -> bool {
-    /// `STORAGE_BUS_TYPE` from `winioctl.h`.
-    const BUS_1394: i32 = 4;
-    const BUS_USB: i32 = 7;
-    const BUS_SD: i32 = 12;
-    const BUS_MMC: i32 = 13;
-    let letter = root.to_string_lossy();
-    let device = HSTRING::from(format!(r"\\.\{}", letter.trim_end_matches('\\')));
-    // SAFETY: Opens the volume without any right, which is enough to ask what it is. `answer` is
-    // as large as said, and only the fixed part at its start is read.
-    unsafe {
-        let Ok(volume) = CreateFileW(
-            &device,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        ) else {
-            return false;
-        };
-        let question = STORAGE_PROPERTY_QUERY {
-            PropertyId: StorageDeviceProperty,
-            QueryType: PropertyStandardQuery,
-            ..Default::default()
-        };
-        let mut answer = [0u64; 128];
-        let mut length = 0;
-        let asked = DeviceIoControl(
-            volume,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some((&raw const question).cast()),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            Some(answer.as_mut_ptr().cast()),
-            size_of_val(&answer) as u32,
-            Some(&raw mut length),
-            None,
-        );
-        let _ = CloseHandle(volume);
-        if asked.is_err() || (length as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-            return false;
-        }
-        let about = &*answer.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>();
-        matches!(about.BusType.0, BUS_1394 | BUS_USB | BUS_SD | BUS_MMC)
     }
 }
 
@@ -403,12 +320,13 @@ pub(super) fn show_windows_menu(folder: &Path, paths: &[PathBuf], at: (i32, i32)
     start_helper(&args);
 }
 
-pub(super) fn show_properties(path: &Path) {
+/// Windows' own box of what `path` is, in a process of its own: it stays when who asked for it goes.
+pub(crate) fn show_properties(path: &Path) {
     start_helper(&[PROPERTIES_ARG.as_ref(), path.as_os_str()]);
 }
 
 /// The second process's whole life. Returns whether `args` were for it.
-pub(super) fn run_helper(args: &[std::ffi::OsString]) -> bool {
+pub(crate) fn run_helper(args: &[std::ffi::OsString]) -> bool {
     let Some(what) = args.first().and_then(|arg| arg.to_str()) else {
         return false;
     };
@@ -608,15 +526,5 @@ mod tests {
         let bytes = std::fs::read(&link).unwrap();
         assert_eq!(bytes[0], 0x4C, "the header of a shortcut");
         std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
-    fn the_disk_windows_is_on_is_no_external_one() {
-        let root = std::env::var_os("SystemDrive")
-            .map(|drive| PathBuf::from(format!("{}\\", drive.to_string_lossy())));
-        if let Some(root) = root {
-            assert_eq!(disk_kind(&root, false), Some(DiskKind::Hard));
-        }
-        assert_eq!(disk_kind(Path::new(r"\\a\b"), true), Some(DiskKind::Server));
     }
 }

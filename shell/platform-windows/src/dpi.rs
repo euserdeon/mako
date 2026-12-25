@@ -89,6 +89,12 @@ pub(crate) fn pointer_monitor_metrics() -> MonitorMetrics {
     }
 }
 
+/// Metrics of the monitor a new window belongs on: that of the window it was asked for in, or the
+/// pointer's where none is told.
+pub(crate) fn monitor_metrics_near(asked_in: Option<ScreenRect>) -> MonitorMetrics {
+    asked_in.map_or_else(pointer_monitor_metrics, monitor_metrics_at)
+}
+
 /// One display: its device name (`\\.\DISPLAY2`, what a Dock on it is known by), whether it
 /// is the main one, and where it is.
 #[derive(Clone, Debug, PartialEq)]

@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use mako_ui::widgets::text_field::TextField;
 use shell_core::IconBitmap;
 use shell_core::i18n::finder_strings;
-use shell_ports::DriveVolume;
+use shell_ports::{DiskKind, DriveVolume};
 
 use crate::config::FinderConfig;
+use crate::group::{FileGroup, Grouping};
 use crate::model::{
-    FileEntry, FileKind, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
+    FileEntry, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
     ViewMode,
 };
+use crate::search::name_has;
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
 use crate::theme::{FinderTheme, FinderThemeMode};
@@ -374,14 +376,15 @@ pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Ve
             }
             segments
         }
-        FinderLocation::Search { root, query } => {
-            let mut segs = path_breadcrumbs(&FinderLocation::Directory(root.clone()), drives);
+        FinderLocation::Search { root, .. } => {
+            let place = if root.as_os_str().is_empty() {
+                FinderLocation::ThisPc
+            } else {
+                FinderLocation::Directory(root.clone())
+            };
+            let mut segs = path_breadcrumbs(&place, drives);
             segs.push(PathSegment {
-                label: FinderLocation::Search {
-                    root: root.clone(),
-                    query: query.clone(),
-                }
-                .title(),
+                label: location.title(),
                 location: location.clone(),
                 is_drive: false,
             });
@@ -394,6 +397,7 @@ pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Ve
         }],
         FinderLocation::Recents
         | FinderLocation::Applications
+        | FinderLocation::Trash
         | FinderLocation::Tag(_) => vec![PathSegment {
             label: location.title(),
             location: location.clone(),
@@ -628,16 +632,24 @@ pub enum DropTarget {
         seg_idx: usize,
         dir: PathBuf,
     },
+    /// The folder that is on show, beside its files.
+    Here { dir: PathBuf },
 }
 
 impl DropTarget {
+    /// Whether it is the Recycle Bin of the sidebar, which has no folder.
+    pub fn is_the_trash(&self) -> bool {
+        self.destination_dir().as_os_str().is_empty()
+    }
+
     pub fn destination_dir(&self) -> &Path {
         match self {
             Self::SidebarItem { dir, .. }
             | Self::EntryFolder { dir, .. }
             | Self::MillerFolder { dir, .. }
             | Self::MillerColumnBackground { dir, .. }
-            | Self::PathBarSegment { dir, .. } => dir.as_path(),
+            | Self::PathBarSegment { dir, .. }
+            | Self::Here { dir } => dir.as_path(),
         }
     }
 }
@@ -653,6 +665,8 @@ pub struct DragState {
     pub label: String,
     pub copy_mode: bool,
     pub drop_target: Option<DropTarget>,
+    /// It comes from another window, which draws what is carried.
+    pub from_outside: bool,
 }
 
 /// Live connection state of a mounted volume / network drive shown in the sidebar.
@@ -677,9 +691,15 @@ pub struct FinderTab {
     pub entries: Vec<FileEntry>,
     /// Indices into `entries` matching the active quick filter (empty filter = all indices).
     pub visible_indices: Vec<usize>,
+    /// What the files that show are grouped by.
+    pub grouping: Grouping,
+    /// The groups they are in, in order; none when they are not grouped.
+    pub groups: Vec<FileGroup>,
     pub selection: SelectionState,
     pub search_query: TextField,
     pub search_active: bool,
+    /// The folder the last search was made from, to go back to after one of all the disks.
+    pub search_home: Option<PathBuf>,
     pub free_bytes: Option<u64>,
     pub is_loading: bool,
     /// Optional human-readable connecting message shown immediately on click (e.g. network drive).
@@ -703,9 +723,12 @@ impl FinderTab {
             forward_scrolls: Vec::new(),
             entries: Vec::new(),
             visible_indices: Vec::new(),
+            grouping: Grouping::default(),
+            groups: Vec::new(),
             selection: SelectionState::default(),
             search_query: TextField::new("", 0),
             search_active: false,
+            search_home: None,
             free_bytes: None,
             is_loading: true,
             loading_message: None,
@@ -755,16 +778,28 @@ impl FinderTab {
             self.forward_stack.clear();
             self.forward_scrolls.clear();
         }
+        self.wait_for(&next);
+        true
+    }
+
+    /// Shows `next` in the place of what is on show, which *Back* does not go back to.
+    pub fn show_instead(&mut self, next: FinderLocation) {
+        self.location = next.clone();
+        self.wait_for(&next);
+    }
+
+    /// Has nothing on show until the files of `next` come.
+    fn wait_for(&mut self, next: &FinderLocation) {
         self.entries.clear();
         self.visible_indices.clear();
+        self.groups.clear();
         self.selection.clear();
         self.free_bytes = None;
         self.load_error = None;
         self.loading_message = None;
         self.status_notice = None;
         self.is_loading = true;
-        self.reset_miller_for_location(&next);
-        true
+        self.reset_miller_for_location(next);
     }
 
     pub fn go_back(&mut self) -> Option<FinderLocation> {
@@ -780,6 +815,7 @@ impl FinderTab {
         self.forward_scrolls.push(cur_scroll_y.max(0.0));
         self.entries.clear();
         self.visible_indices.clear();
+        self.groups.clear();
         self.selection.clear();
         self.free_bytes = None;
         self.load_error = None;
@@ -803,6 +839,7 @@ impl FinderTab {
         self.back_scrolls.push(cur_scroll_y.max(0.0));
         self.entries.clear();
         self.visible_indices.clear();
+        self.groups.clear();
         self.selection.clear();
         self.free_bytes = None;
         self.load_error = None;
@@ -854,9 +891,17 @@ impl FinderTab {
             self.entries.clear();
             self.load_error = None;
         }
-        self.entries.extend(chunk);
-        sort_entries(&mut self.entries, sort_col, sort_order, folders_first);
-        self.rebuild_visible_indices();
+        let add = |tab: &mut Self| {
+            tab.entries.extend(chunk);
+            sort_entries(&mut tab.entries, sort_col, sort_order, folders_first);
+        };
+        if matches!(self.location, FinderLocation::Search { .. }) {
+            // More are found while the first are being chosen from.
+            self.keeping_the_selection(add);
+        } else {
+            add(self);
+            self.rebuild_visible_indices();
+        }
         if is_first && self.miller_columns.is_empty() {
             self.sync_first_miller_column();
         }
@@ -888,12 +933,45 @@ impl FinderTab {
     }
 
     pub fn resort(&mut self, sort_col: SortColumn, sort_order: SortOrder, folders_first: bool) {
+        self.keeping_the_selection(|tab| {
+            sort_entries(&mut tab.entries, sort_col, sort_order, folders_first);
+        });
+        for col in &mut self.miller_columns {
+            sort_entries(&mut col.entries, sort_col, sort_order, folders_first);
+        }
+    }
+
+    /// Gives the folders of this tab the sizes that were found. Whether any is new.
+    pub fn note_folder_sizes(&mut self, found: &HashMap<PathBuf, FolderMeasure>) -> bool {
+        let mut changed = false;
+        for entry in self.entries.iter_mut().filter(|entry| entry.is_dir && !entry.kind.is_drive()) {
+            if let Some(folder) = found.get(&entry.path)
+                && entry.size_bytes != folder.bytes
+            {
+                entry.size_bytes = folder.bytes;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Groups the files that show by `grouping`. Whether that is another than before.
+    pub fn group(&mut self, grouping: Grouping) -> bool {
+        if self.grouping == grouping {
+            return false;
+        }
+        self.keeping_the_selection(|tab| tab.grouping = grouping);
+        true
+    }
+
+    /// Changes the order of the files; the same ones stay selected.
+    fn keeping_the_selection(&mut self, change: impl FnOnce(&mut Self)) {
         let selected_paths: HashSet<PathBuf> = self
             .selected_entries()
             .into_iter()
             .map(|e| e.path.clone())
             .collect();
-        sort_entries(&mut self.entries, sort_col, sort_order, folders_first);
+        change(self);
         self.rebuild_visible_indices();
         self.selection.clear();
         if !selected_paths.is_empty() {
@@ -909,25 +987,23 @@ impl FinderTab {
                 .collect();
             self.selection.set_indices(new_indices);
         }
-        for col in &mut self.miller_columns {
-            sort_entries(&mut col.entries, sort_col, sort_order, folders_first);
-        }
     }
 
     /// Recomputes `visible_indices` from the inline quick-filter query (case-insensitive substring).
     pub fn rebuild_visible_indices(&mut self) {
         self.visible_indices.clear();
-        let query = self.search_query.text().trim().to_ascii_lowercase();
+        let query = self.search_query.text().trim();
         let filter_inline = !query.is_empty() && !matches!(self.location, FinderLocation::Search { .. });
         if !filter_inline {
             self.visible_indices.extend(0..self.entries.len());
         } else {
             for (idx, entry) in self.entries.iter().enumerate() {
-                if entry.name.to_ascii_lowercase().contains(&query) {
+                if name_has(&entry.name, query) {
                     self.visible_indices.push(idx);
                 }
             }
         }
+        self.groups = self.grouping.arrange(&self.entries, &mut self.visible_indices);
         let max_vis = self.visible_indices.len();
         if self.selection.sorted_indices().iter().any(|&i| i >= max_vis) {
             self.selection.clear();
@@ -991,7 +1067,7 @@ impl FinderTab {
                         .rev()
                         .find_map(MillerColumn::selected_entry)
                 }),
-            ViewMode::Icons | ViewMode::List => self.primary_selected_entry(),
+            ViewMode::Icons | ViewMode::List | ViewMode::Gallery => self.primary_selected_entry(),
         }
     }
 }
@@ -1008,18 +1084,37 @@ pub struct FinderModel {
     pub active_tab: usize,
     pub next_tab_id: u64,
     pub sidebar_sections: Vec<SidebarSection>,
+    /// The section that opens or folds now, and how much of it is seen.
+    pub folding: Option<(&'static str, f32)>,
     pub drives: Vec<DriveVolume>,
     /// Per-drive live connection status keyed by normalized uppercase root (e.g. `"P:\\"`).
     pub drive_states: HashMap<String, DriveConnectionState>,
+    /// The disks that Windows was asked to let go of, until it answers.
+    pub ejecting: Vec<PathBuf>,
     pub tag_store: TagStore,
     pub undo_stack: UndoStack,
     pub rename: Option<RenameState>,
     pub batch_rename: Option<BatchRenameState>,
     pub quick_look: Option<QuickLookState>,
+    /// The file the gallery shows large, and what is known of it.
+    pub gallery: Option<QuickLookState>,
     pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
     pub window_focused: bool,
     pub utc_offset_secs: i32,
+    /// What is in the folders that were looked into.
+    pub measured: HashMap<PathBuf, FolderMeasure>,
+    /// The user's own folders, by the names they have in the sidebar.
+    pub known_folders: Vec<(shell_ports::KnownFolderKind, String, PathBuf)>,
+}
+
+/// How much is in a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderMeasure {
+    /// What lies right in it.
+    pub items: u64,
+    /// All that is in it, however deep.
+    pub bytes: u64,
 }
 
 impl FinderModel {
@@ -1043,17 +1138,22 @@ impl FinderModel {
             active_tab: 0,
             next_tab_id: 2,
             sidebar_sections: Vec::new(),
+            folding: None,
             drives: Vec::new(),
             drive_states: HashMap::new(),
+            ejecting: Vec::new(),
             tag_store,
             undo_stack: UndoStack::new(),
             rename: None,
             batch_rename: None,
             quick_look: None,
+            gallery: None,
             go_to_folder: None,
             drag: None,
             window_focused: true,
             utc_offset_secs,
+            measured: HashMap::new(),
+            known_folders: Vec::new(),
         }
     }
 
@@ -1089,6 +1189,13 @@ impl FinderModel {
         } else {
             (self.config.sort_column, self.config.sort_order)
         }
+    }
+
+    /// Groups the active tab as its folder is grouped. Whether anything changed place.
+    pub fn sync_grouping(&mut self) -> bool {
+        let by = self.config.group_for_location(&self.active_tab().location);
+        let utc_offset_secs = self.utc_offset_secs;
+        self.active_tab_mut().group(Grouping { by, utc_offset_secs, now: None })
     }
 
     pub fn active_tab_mut(&mut self) -> &mut FinderTab {
@@ -1142,9 +1249,33 @@ impl FinderModel {
         known_folders: &[(shell_ports::KnownFolderKind, String, PathBuf)],
         drives: Vec<DriveVolume>,
     ) {
+        self.known_folders = known_folders.to_vec();
+        let before = std::mem::replace(&mut self.drives, drives);
+        // How much a server has is told later, by itself: until then it is what it said last.
+        for disk in self.drives.iter_mut().filter(|disk| disk.kind == DiskKind::Server) {
+            let known = before.iter().find(|known| known.root_path == disk.root_path);
+            if let Some(known) = known.filter(|_| disk.total_bytes == 0) {
+                (disk.total_bytes, disk.free_bytes) = (known.total_bytes, known.free_bytes);
+            }
+        }
+        let drives = &self.drives;
+        self.ejecting.retain(|root| drives.iter().any(|disk| disk.root_path == *root));
+        self.refresh_sidebar();
+    }
+
+    /// How much of a section of the sidebar is seen, from none to all of it.
+    pub fn section_open(&self, key: &str) -> f32 {
+        match self.folding {
+            Some((moving, open)) if moving == key => open,
+            _ if self.config.folded_sections.iter().any(|folded| folded == key) => 0.0,
+            _ => 1.0,
+        }
+    }
+
+    /// Puts together what the sidebar has, from the folders and the disks that are known.
+    pub fn refresh_sidebar(&mut self) {
         use shell_ports::KnownFolderKind;
         let t = finder_strings();
-        self.drives = drives;
 
         // Recents stands alone above the sections, with no title.
         let recents = SidebarItem {
@@ -1162,7 +1293,7 @@ impl FinderModel {
         });
 
         let mut onedrive_items = Vec::new();
-        for (kind, label, path) in known_folders {
+        for (kind, label, path) in &self.known_folders {
             match kind {
                 KnownFolderKind::OneDrive => {
                     onedrive_items.push(SidebarItem {
@@ -1209,6 +1340,19 @@ impl FinderModel {
             }
         }
 
+        for (at, search) in self.config.saved_searches.iter().enumerate() {
+            favorites.push(SidebarItem {
+                id: format!("fav:search:{at}"),
+                label: search.query.clone(),
+                icon: SidebarIconKind::SmartFolder,
+                location: FinderLocation::Search {
+                    root: search.root.clone(),
+                    query: search.query.clone(),
+                    filter: search.filter,
+                },
+            });
+        }
+
         let mut locations = Vec::new();
         locations.push(SidebarItem {
             id: "loc:thispc".to_string(),
@@ -1220,10 +1364,17 @@ impl FinderModel {
             locations.push(SidebarItem {
                 id: format!("loc:{}", drv.root_path.to_string_lossy()),
                 label: drv.display_name.clone(),
-                icon: SidebarIconKind::Drive,
+                icon: drv.kind.into(),
                 location: FinderLocation::Directory(drv.root_path.clone()),
             });
         }
+
+        locations.push(SidebarItem {
+            id: "loc:trash".to_string(),
+            label: t.recycle_bin.to_string(),
+            icon: SidebarIconKind::Trash,
+            location: FinderLocation::Trash,
+        });
 
         let tags: Vec<SidebarItem> = TagColor::ALL
             .iter()
@@ -1236,20 +1387,23 @@ impl FinderModel {
             .collect();
 
         let mut sections = vec![
-            SidebarSection { title: String::new(), items: vec![recents] },
-            SidebarSection { title: t.favorites.to_string(), items: favorites },
+            SidebarSection { key: "", title: String::new(), items: vec![recents] },
+            SidebarSection { key: "favorites", title: t.favorites.to_string(), items: favorites },
         ];
         if !onedrive_items.is_empty() {
             sections.push(SidebarSection {
+                key: "onedrive",
                 title: "OneDrive".to_string(),
                 items: onedrive_items,
             });
         }
         sections.push(SidebarSection {
+            key: "locations",
             title: t.locations.to_string(),
             items: locations,
         });
         sections.push(SidebarSection {
+            key: "tags",
             title: t.tags.to_string(),
             items: tags,
         });
@@ -1261,7 +1415,7 @@ impl FinderModel {
     /// ([`Self::relabel_drives`]).
     pub fn relabel_entries(&mut self) {
         let relabel = |entry: &mut FileEntry| {
-            if entry.kind != FileKind::Drive {
+            if !entry.kind.is_drive() {
                 entry.kind_label = entry.kind.display_label(&entry.extension);
             }
         };
@@ -1277,16 +1431,17 @@ impl FinderModel {
         }
     }
 
-    /// Names the drives on show in "This PC" as their volumes are named now.
+    /// Has the disks on show in "This PC" be as they are now: their names, and how full they are.
     pub fn relabel_drives(&mut self) {
         for tab in &mut self.tabs {
+            if tab.location == FinderLocation::ThisPc && tab.free_bytes.is_some() {
+                tab.free_bytes = Some(self.drives.iter().map(|disk| disk.free_bytes).sum());
+            }
             for entry in &mut tab.entries {
-                if entry.kind == FileKind::Drive
+                if entry.kind.is_drive()
                     && let Some(volume) = self.drives.iter().find(|d| d.root_path == entry.path)
                 {
-                    let named = FileEntry::from_drive(volume);
-                    entry.name = named.name;
-                    entry.kind_label = named.kind_label;
+                    *entry = FileEntry { tags: std::mem::take(&mut entry.tags), ..FileEntry::from_drive(volume) };
                 }
             }
         }
@@ -1317,6 +1472,11 @@ impl FinderModel {
         None
     }
 
+    /// The disk whose root `path` is.
+    pub fn disk_at(&self, path: &Path) -> Option<&DriveVolume> {
+        self.drives.iter().find(|disk| disk.root_path == path)
+    }
+
     /// Returns the matching `DriveVolume` for `path`, if any.
     pub fn drive_for_path(&self, path: &Path) -> Option<&DriveVolume> {
         let key = Self::drive_root_key(path)?;
@@ -1327,7 +1487,7 @@ impl FinderModel {
 
     /// Returns `true` if `path` resides on a mapped network drive (`DRIVE_REMOTE`).
     pub fn is_network_path(&self, path: &Path) -> bool {
-        self.drive_for_path(path).is_some_and(|d| d.is_network)
+        self.drive_for_path(path).is_some_and(|d| d.kind == DiskKind::Server)
             || path.to_string_lossy().starts_with(r"\\")
     }
 
@@ -1398,6 +1558,7 @@ mod tests {
                 size_bytes: 0,
                 modified_unix_secs: 1_700_000_000,
                 created_unix_secs: 1_700_000_000,
+                accessed_unix_secs: 0,
                 extension: String::new(),
             },
             Vec::new(),
@@ -1437,8 +1598,7 @@ mod tests {
             display_name: name.to_string(),
             total_bytes: 2,
             free_bytes: 1,
-            is_removable: false,
-            is_network: false,
+            ..DriveVolume::default()
         };
         let shown = |model: &FinderModel| -> Vec<(String, String)> {
             let entries = &model.active_tab().entries;
@@ -1494,6 +1654,7 @@ mod tests {
                 size_bytes: 42,
                 modified_unix_secs: 0,
                 created_unix_secs: 0,
+                accessed_unix_secs: 0,
                 extension: "pdf".to_string(),
             },
             Vec::new(),
@@ -1538,8 +1699,7 @@ mod tests {
             display_name: "System (C:)".to_string(),
             total_bytes: 100,
             free_bytes: 50,
-            is_removable: false,
-            is_network: false,
+            ..DriveVolume::default()
         }];
         let segs = path_breadcrumbs(
             &FinderLocation::Directory(PathBuf::from(r"C:\Users\Daniel\Projects")),

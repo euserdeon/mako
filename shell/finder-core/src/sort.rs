@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::model::{FileEntry, SortColumn, SortOrder};
+use crate::tags::TagColor;
 
 /// Compares two strings using Finder-style natural ordering (`"file2.txt" < "file10.txt"`),
 /// case-insensitively with deterministic tie-breaking.
@@ -83,24 +84,21 @@ pub fn sort_entries(
         let primary = match column {
             SortColumn::Name => compare_natural(&a.name, &b.name),
             SortColumn::Size => {
-                let sa = if a.is_dir { None } else { Some(a.size_bytes) };
-                let sb = if b.is_dir { None } else { Some(b.size_bytes) };
-                sa.cmp(&sb)
+                // A folder has a size once it was measured; until then it comes before all files.
+                let known = |entry: &FileEntry| {
+                    (!entry.is_dir || entry.size_bytes > 0).then_some(entry.size_bytes)
+                };
+                known(a).cmp(&known(b))
             }
             SortColumn::Kind => compare_natural(&a.kind_label, &b.kind_label),
             SortColumn::Modified => a.modified_unix_secs.cmp(&b.modified_unix_secs),
-            SortColumn::DateAdded => {
-                let ta = if a.created_unix_secs > 0 {
-                    a.created_unix_secs
-                } else {
-                    a.modified_unix_secs
+            SortColumn::DateAdded => a.added_unix_secs().cmp(&b.added_unix_secs()),
+            SortColumn::LastOpened => a.accessed_unix_secs.cmp(&b.accessed_unix_secs),
+            SortColumn::Tags => {
+                let first = |entry: &FileEntry| {
+                    TagColor::ALL.iter().position(|color| entry.tags.contains(color)).unwrap_or(usize::MAX)
                 };
-                let tb = if b.created_unix_secs > 0 {
-                    b.created_unix_secs
-                } else {
-                    b.modified_unix_secs
-                };
-                ta.cmp(&tb)
+                first(a).cmp(&first(b))
             }
         };
 
@@ -129,6 +127,7 @@ mod tests {
             size_bytes: size,
             modified_unix_secs: modified,
             created_unix_secs: modified,
+            accessed_unix_secs: 0,
             extension: String::new(),
             kind: if is_dir {
                 FileKind::Folder

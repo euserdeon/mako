@@ -3,14 +3,18 @@
 //! Converts raw pointer and keyboard inputs into state updates, dirty-region hints,
 //! and asynchronous OS side effects (`FinderEffect`) without touching Win32/Wayland.
 
+mod commands;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
 use finder_core::{
+    PictureFormat,
     BatchRenameField, BatchRenameState, DragState, DriveConnectionState, DropTarget, FileEntry,
     FinderLocation, FinderModel, GoToFolderState, QuickLookContent, QuickLookState, RenameState,
-    TagColor, UndoAction, ViewMode, path_breadcrumbs,
+    SavedSearch, SearchFilter, TagColor, UndoAction, ViewMode, is_in_the_trash, path_breadcrumbs,
 };
+use shell_ports::{DiskKind, DiskState};
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
@@ -21,12 +25,15 @@ use mako_ui::widgets::state::{
     Key as UiKey, Modifiers as UiModifiers,
 };
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
+use mako_ui::geom::inflate;
 use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, InspectorActionKind, hit_test};
-use crate::layout::FinderLayout;
+use crate::layout::{FinderLayout, StripDeed};
 use crate::scroll::SmoothScroller;
+
+pub use commands::{FinderCommand, MenuFacts, Place, Spacing};
 
 /// Dirty-region bitmask guiding partial CPU repaints and partial `BitBlt` presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +52,11 @@ impl DirtyRegion {
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     #[inline]
@@ -178,6 +190,14 @@ pub enum ContextMenuKind {
     SidebarFavorite {
         path: PathBuf,
     },
+    /// One of the searches kept in the sidebar.
+    SavedSearch {
+        at: u8,
+    },
+    /// The Recycle Bin in the sidebar.
+    SidebarTrash,
+    /// What the files of a search are.
+    SearchFilter,
 }
 
 /// Asynchronous OS/worker effects emitted by `FinderController`.
@@ -196,6 +216,41 @@ pub enum FinderEffect {
     CreateFolder {
         parent: PathBuf,
     },
+    /// A new folder with these files in it.
+    CreateFolderWith {
+        parent: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    /// Another window, at this folder or at the user's own.
+    OpenNewWindow(Option<PathBuf>),
+    OpenWith {
+        paths: Vec<PathBuf>,
+        program: String,
+    },
+    OpenWithOther(PathBuf),
+    Print(Vec<PathBuf>),
+    Compress(Vec<PathBuf>),
+    Extract(PathBuf),
+    MakeAliases(Vec<PathBuf>),
+    /// Turns pictures a quarter, where they are.
+    TurnPictures { paths: Vec<PathBuf>, right: bool },
+    /// Puts pictures in a PDF next to the first.
+    MakePdf(Vec<PathBuf>),
+    /// Makes files of another kind of pictures, next to them.
+    ConvertPictures { paths: Vec<PathBuf>, to: PictureFormat },
+    /// Puts a folder in the Dock.
+    AddToDock(PathBuf),
+    /// Opens the list of what was copied, which the Dock has.
+    ShowClipboard,
+    ShowOriginal(PathBuf),
+    Eject(PathBuf),
+    /// Has Windows ask for the password of a locked disk, and goes there once it is open.
+    UnlockDisk(PathBuf),
+    /// Opens Windows' own window to erase a disk.
+    EraseDisk(PathBuf),
+    RenameDisk { root: PathBuf, name: String },
+    /// Does what the menu or a key asks, once the program has said what it knows of it.
+    Run(FinderCommand),
     RenamePath {
         from: PathBuf,
         new_name: String,
@@ -213,6 +268,10 @@ pub enum FinderEffect {
     PasteFromClipboard {
         dst_dir: PathBuf,
     },
+    /// Moves the files of the clipboard here, copied or cut.
+    MoveFromClipboard {
+        dst_dir: PathBuf,
+    },
     CopyItems {
         sources: Vec<PathBuf>,
         dst_dir: PathBuf,
@@ -222,12 +281,12 @@ pub enum FinderEffect {
         dst_dir: PathBuf,
     },
     TrashItems(Vec<PathBuf>),
+    /// Deletes files for good, once the user says so.
     DeletePermanent(Vec<PathBuf>),
-    StartRecursiveSearch {
-        tab_id: u64,
-        root: PathBuf,
-        query: String,
-    },
+    /// Takes files out of the Recycle Bin: to where they were, or into a folder.
+    PutBack { files: Vec<PathBuf>, into: Option<PathBuf> },
+    /// Deletes everything in the Recycle Bin for good, once the user says so.
+    EmptyTrash,
     LoadQuickLook(FileEntry),
     LoadQuickLookPdfPage {
         path: PathBuf,
@@ -254,7 +313,8 @@ pub enum FinderEffect {
     },
     OpenInTerminal(PathBuf),
     RevealInExplorer(PathBuf),
-    ShowProperties(PathBuf),
+    /// A window with what is known of each of them, or one for all.
+    GetInfo { paths: Vec<PathBuf>, together: bool },
     StartExternalDrag {
         paths: Vec<PathBuf>,
         copy_mode: bool,
@@ -273,6 +333,25 @@ enum ResizeDrag {
     MillerColumn { start_x: f32, start_width: f32 },
     Scrollbar { grab_offset_y: f32 },
     MillerScrollbar { col_idx: usize, grab_offset_y: f32 },
+    IconSize,
+}
+
+/// How long a file is held over a folder before it opens.
+const SPRING_DELAY: f32 = 0.5;
+/// How long after a click on a name it can be written in: a second click would open the file.
+const RENAME_DELAY: f32 = 0.5;
+
+/// What happens when nothing else does for a while.
+#[derive(Debug, Clone, PartialEq)]
+enum Later {
+    Rename(PathBuf),
+    Open(DropTarget),
+}
+
+#[derive(Debug, Clone)]
+struct Wait {
+    then: Later,
+    left: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -354,6 +433,8 @@ fn is_release_activated(hit: FinderHitTarget) -> bool {
             | FinderHitTarget::BatchRenamePosition(_)
             | FinderHitTarget::PathBarSegment(_)
             | FinderHitTarget::SidebarItem { .. }
+            | FinderHitTarget::SidebarEject { .. }
+            | FinderHitTarget::SidebarSection(_)
             | FinderHitTarget::GoToFolderScrim
             | FinderHitTarget::GoToFolderGoButton
             | FinderHitTarget::GoToFolderSuggestion(_)
@@ -370,6 +451,7 @@ fn is_release_activated(hit: FinderHitTarget) -> bool {
             | FinderHitTarget::ToolbarViewIcons
             | FinderHitTarget::ToolbarViewList
             | FinderHitTarget::ToolbarViewColumns
+            | FinderHitTarget::ToolbarViewGallery
             | FinderHitTarget::ToolbarActionShare
             | FinderHitTarget::ToolbarActionTag
             | FinderHitTarget::ToolbarActionMore
@@ -377,6 +459,7 @@ fn is_release_activated(hit: FinderHitTarget) -> bool {
             | FinderHitTarget::ToolbarSearchClear
             | FinderHitTarget::TabItem(_)
             | FinderHitTarget::TabClose(_)
+            | FinderHitTarget::StripButton(_)
             | FinderHitTarget::NewTabButton
             | FinderHitTarget::ListColumnHeader(_)
             | FinderHitTarget::StatusActionButton
@@ -417,6 +500,7 @@ pub enum FinderFocus {
     ToolbarViewIcons,
     ToolbarViewList,
     ToolbarViewColumns,
+    ToolbarViewGallery,
     ToolbarActionShare,
     ToolbarActionTag,
     ToolbarActionMore,
@@ -425,13 +509,14 @@ pub enum FinderFocus {
 }
 
 impl FinderFocus {
-    const ORDER: [Self; 11] = [
+    const ORDER: [Self; 12] = [
         Self::Content,
         Self::ToolbarBack,
         Self::ToolbarForward,
         Self::ToolbarViewIcons,
         Self::ToolbarViewList,
         Self::ToolbarViewColumns,
+        Self::ToolbarViewGallery,
         Self::ToolbarActionShare,
         Self::ToolbarActionTag,
         Self::ToolbarActionMore,
@@ -468,10 +553,19 @@ pub struct FinderController {
     viewport_height: f32,
     dpi_scale: f32,
     dirty: DirtyRegion,
+    /// The only part of the files that has to be drawn again, when `dirty` has `CONTENT` and it
+    /// is not all of them.
+    dirty_part: Option<RectF>,
+    taken_part: Option<RectF>,
     perf_trace: bool,
     layout_samples_us: Vec<u64>,
     typeahead_buf: String,
     typeahead_last: Option<Instant>,
+    wait: Option<Wait>,
+    /// The chosen file whose name the button went down on.
+    pressed_name: Option<PathBuf>,
+    /// When the window came to the front: the click that brings it there renames nothing.
+    in_front_since: Option<Instant>,
 }
 
 impl FinderController {
@@ -506,10 +600,15 @@ impl FinderController {
             viewport_height: height,
             dpi_scale,
             dirty: DirtyRegion::FULL,
+            dirty_part: None,
+            taken_part: None,
             perf_trace: false,
             layout_samples_us: Vec::new(),
             typeahead_buf: String::new(),
             typeahead_last: None,
+            wait: None,
+            pressed_name: None,
+            in_front_since: None,
         };
         ctrl.set_reduced_motion(initial_reduced);
         ctrl.recompute_layout();
@@ -538,6 +637,7 @@ impl FinderController {
             ViewMode::Icons => tb.view_icons_btn,
             ViewMode::List => tb.view_list_btn,
             ViewMode::Columns => tb.view_columns_btn,
+            ViewMode::Gallery => tb.view_gallery_btn,
         }
     }
 
@@ -622,6 +722,7 @@ impl FinderController {
             FinderFocus::ToolbarViewIcons => self.switch_view_mode(ViewMode::Icons, effects),
             FinderFocus::ToolbarViewList => self.switch_view_mode(ViewMode::List, effects),
             FinderFocus::ToolbarViewColumns => self.switch_view_mode(ViewMode::Columns, effects),
+            FinderFocus::ToolbarViewGallery => self.switch_view_mode(ViewMode::Gallery, effects),
             FinderFocus::ToolbarActionShare => {
                 self.activate_release_target(
                     FinderHitTarget::ToolbarActionShare,
@@ -712,10 +813,89 @@ impl FinderController {
 
     pub fn mark_dirty(&mut self, region: DirtyRegion) {
         self.dirty = self.dirty.union(region);
+        if region.contains(DirtyRegion::CONTENT) {
+            self.dirty_part = None;
+        }
+    }
+
+    /// Only `part` of the files looks different.
+    fn mark_content_part(&mut self, part: RectF) {
+        if !self.dirty.contains(DirtyRegion::CONTENT) {
+            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+            self.dirty_part = Some(part);
+        } else if let Some(before) = self.dirty_part {
+            self.dirty_part = Some(union_rect(before, part));
+        }
     }
 
     pub fn take_dirty(&mut self) -> DirtyRegion {
+        self.taken_part = self.dirty_part.take();
         std::mem::replace(&mut self.dirty, DirtyRegion::NONE)
+    }
+
+    /// The part of the files that the `CONTENT` of the last `take_dirty` is about: `None` is all.
+    pub fn content_part(&self) -> Option<RectF> {
+        self.taken_part
+    }
+
+    /// Where `hit` looks different under the pointer, for what lies among the files.
+    fn hover_part(&self, hit: FinderHitTarget) -> Option<RectF> {
+        let layout = &self.layout;
+        match hit {
+            FinderHitTarget::ListRow(idx) => {
+                layout.list_rows.iter().find(|row| row.visible_idx == idx).map(|row| row.rect)
+            }
+            FinderHitTarget::IconCell(idx) => {
+                let cell = layout.icon_cells.iter().find(|cell| cell.visible_idx == idx)?;
+                let around = 10.0 * layout.scale;
+                Some(inflate(cell.icon_rect, around))
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => layout
+                .miller_columns
+                .iter()
+                .find(|column| column.col_idx == col_idx)?
+                .rows
+                .iter()
+                .find(|row| row.visible_idx == entry_idx)
+                .map(|row| row.rect),
+            FinderHitTarget::ScrollbarThumb => Some(scrollbar_strip(layout.content_viewport, layout.scale)),
+            FinderHitTarget::MillerScrollbarThumb(col_idx) => layout
+                .miller_columns
+                .iter()
+                .find(|column| column.col_idx == col_idx)
+                .map(|column| scrollbar_strip(column.rect, layout.scale)),
+            _ => None,
+        }
+    }
+
+    /// Another thing is under the pointer: only the two of them look different.
+    fn mark_hover(&mut self, before: FinderHitTarget, now: FinderHitTarget) {
+        for hit in [before, now] {
+            match hit {
+                // These look the same under the pointer.
+                FinderHitTarget::ListColumnHeader(_)
+                | FinderHitTarget::ListColumnDivider(_)
+                | FinderHitTarget::MillerColumnBg(_)
+                | FinderHitTarget::MillerColumnDivider(_)
+                | FinderHitTarget::ScrollbarTrack
+                | FinderHitTarget::ContentEmpty
+                | FinderHitTarget::InspectorBackground
+                | FinderHitTarget::PathBarBackground => {}
+                _ => match self.hover_part(hit) {
+                    Some(part) => self.mark_content_part(part),
+                    None => self.mark_dirty(region_for_hit(hit)),
+                },
+            }
+        }
+    }
+
+    /// All that the selection changes in the look of a file, if it is on screen.
+    fn selected_part(&self, idx: usize) -> Option<RectF> {
+        let row = self.layout.list_rows.iter().find(|row| row.visible_idx == idx).map(|row| row.rect);
+        row.or_else(|| {
+            let cell = self.layout.icon_cells.iter().find(|cell| cell.visible_idx == idx)?;
+            Some(inflate(cell.rect, 4.0 * self.layout.scale))
+        })
     }
 
     pub fn is_animating(&self) -> bool {
@@ -733,36 +913,58 @@ impl FinderController {
             || self.view_glide.is_moving()
             || self.model.active_tab().is_loading
             || self.model.any_drive_connecting()
+            || self.model.folding.is_some()
+            || self.wait.is_some()
+            || self.drag_at_an_edge().is_some()
     }
 
     /// Advances smooth scroll springs, Liquid Glass traffic light springs, sidebar pills, and spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
-        let mut moving = false;
-        let mut sidebar_scrolled = false;
-        let mut content_scrolled = false;
+        let mut moving = self.wait.is_some() || self.drag_at_an_edge().is_some();
+        let mut sidebar_scrolled = self.step_folding(dt);
+        if sidebar_scrolled {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+        }
         if self.sidebar_scroll.step(dt) {
             moving = true;
             sidebar_scrolled = true;
             self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
         }
-        if self.content_scroll.step(dt) {
-            moving = true;
-            content_scrolled = true;
-            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        // Files that stay where they are are not drawn again while the scrollbar fades over them.
+        let scale = self.layout.scale;
+        let mut faded = Vec::new();
+        let alpha = self.content_scroll.scrollbar_alpha;
+        moving |= self.content_scroll.step(dt);
+        if self.content_scroll.scrollbar_alpha != alpha {
+            faded.push(scrollbar_strip(self.layout.content_viewport, scale));
         }
-        if self.miller_scroll_x.step(dt) {
-            moving = true;
-            content_scrolled = true;
-            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        let alpha = self.miller_scroll_x.scrollbar_alpha;
+        moving |= self.miller_scroll_x.step(dt);
+        if self.miller_scroll_x.scrollbar_alpha != alpha {
+            faded.push(self.layout.gallery.map_or(self.layout.content_viewport, |gallery| gallery.strip));
         }
-        let mut column_moved = false;
-        for col in &mut self.model.active_tab_mut().miller_columns {
-            column_moved |= col.scroll.step(dt);
+        for (idx, col) in self.model.active_tab_mut().miller_columns.iter_mut().enumerate() {
+            let alpha = col.scroll.scrollbar_alpha;
+            moving |= col.scroll.step(dt);
+            if col.scroll.scrollbar_alpha != alpha {
+                let column = self.layout.miller_columns.iter().find(|column| column.col_idx == idx);
+                faded.extend(column.map(|column| scrollbar_strip(column.rect, scale)));
+            }
         }
-        if column_moved {
-            moving = true;
-            content_scrolled = true;
-            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        let content_scrolled = !self.layout.is_placed_at(
+            &self.model,
+            self.content_scroll.offset(),
+            self.miller_scroll_x.offset(),
+        );
+        match self.layout.gallery {
+            // The file that is shown large stays where it is.
+            Some(gallery) if content_scrolled => faded.push(gallery.strip),
+            _ if content_scrolled => self.mark_dirty(DirtyRegion::CONTENT),
+            _ => {}
+        }
+        for strip in faded {
+            self.mark_content_part(strip);
         }
         if self.chrome_anim.step(dt) {
             moving = true;
@@ -796,7 +998,7 @@ impl FinderController {
             self.spinner_phase = (self.spinner_phase + dt * 5.2) % std::f32::consts::TAU;
             moving = true;
             if tab_loading {
-                self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+                self.mark_dirty(DirtyRegion::CONTENT);
             }
             if drive_connecting {
                 self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
@@ -825,6 +1027,270 @@ impl FinderController {
         }
     }
 
+    /// The size the pointer is at on the track of the status bar.
+    fn size_icons_at(&mut self, x: f32) {
+        let Some(track) = self.layout.icon_size_track else {
+            return;
+        };
+        let at = ((x - track.x) / track.width.max(1.0)).clamp(0.0, 1.0);
+        let zoom = ((0.75 + at * 1.25) * 100.0).round() / 100.0;
+        if (zoom - self.model.config.user_zoom_scale).abs() < 1e-4 {
+            return;
+        }
+        // What is in the middle stays there.
+        let half = self.layout.content_viewport.height * 0.5;
+        let middle = (self.content_scroll.offset() + half) / self.layout.content_total_height.max(1.0);
+        self.model.config.user_zoom_scale = zoom;
+        self.recompute_layout();
+        if self.content_scroll.max_offset > 0.0 {
+            self.content_scroll.jump_to(middle * self.layout.content_total_height - half);
+            self.recompute_layout();
+        }
+        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+    }
+
+    /// Shows only the title of a section of the sidebar, or all of it again.
+    fn fold_section(&mut self, section_idx: usize, effects: &mut Vec<FinderEffect>) {
+        let key = self.model.sidebar_sections.get(section_idx).map(|section| section.key);
+        let Some(key) = key.filter(|key| !key.is_empty()) else {
+            return;
+        };
+        let open = self.model.section_open(key);
+        let folded = &mut self.model.config.folded_sections;
+        match folded.iter().position(|folded| folded == key) {
+            Some(at) => _ = folded.remove(at),
+            None => folded.push(key.to_string()),
+        }
+        self.model.folding = (!self.reduced_motion).then_some((key, open));
+        self.recompute_layout();
+        self.snap_sidebar_physics();
+        self.mark_dirty(DirtyRegion::SIDEBAR);
+        effects.push(FinderEffect::SaveConfig);
+    }
+
+    /// Moves the section that opens or folds. Returns whether one did.
+    fn step_folding(&mut self, dt: f32) -> bool {
+        let Some((key, open)) = self.model.folding else {
+            return false;
+        };
+        let folds = self.model.config.folded_sections.iter().any(|folded| folded == key);
+        let end = if folds { 0.0 } else { 1.0 };
+        let next = open + (end - open) * (1.0 - (-dt * 20.0).exp());
+        self.model.folding = ((end - next).abs() > 0.004).then_some((key, next));
+        true
+    }
+
+    /// Whether the pointer is on the name of a file, and not only on its row.
+    fn is_on_a_name(&self, hit: FinderHitTarget, x: f32, y: f32) -> bool {
+        // As wide as the name is, more or less: the rest of the row only chooses the file.
+        let is_in_row = |left: f32, right: f32, name: &str| {
+            let start = left + self.layout.row_height * 1.1;
+            let width = name.chars().count() as f32 * 7.5 * self.layout.content_scale;
+            x >= start && x < (start + width).min(right)
+        };
+        let tab = self.model.active_tab();
+        match hit {
+            FinderHitTarget::IconCell(idx) => {
+                let cell = self.layout.icon_cells.iter().find(|cell| cell.visible_idx == idx);
+                cell.is_some_and(|cell| cell.label_rect.contains(x, y))
+            }
+            FinderHitTarget::ListRow(idx) => {
+                let column = self.layout.list_columns.first().map(|column| column.rect);
+                column.zip(tab.visible_entry(idx)).is_some_and(|(column, entry)| {
+                    is_in_row(column.x, column.right(), &entry.name)
+                })
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                let rect = self.layout.miller_columns.iter().find(|column| column.col_idx == col_idx);
+                let entry = tab.miller_columns.get(col_idx).and_then(|column| column.entries.get(entry_idx));
+                rect.zip(entry).is_some_and(|(column, entry)| {
+                    is_in_row(column.rect.x, column.rect.right() - 20.0 * self.layout.scale, &entry.name)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The file whose name was clicked, if it was already the only one chosen.
+    fn name_to_write(&self, hit: FinderHitTarget, x: f32, y: f32, mods: Modifiers) -> Option<PathBuf> {
+        let came_now = self.in_front_since.is_some_and(|since| since.elapsed().as_millis() < 200);
+        if came_now || mods.ctrl || mods.shift || mods.alt || !self.is_on_a_name(hit, x, y) {
+            return None;
+        }
+        let tab = self.model.active_tab();
+        match hit {
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                let column = tab.miller_columns.get(col_idx)?;
+                let is_chosen = tab.active_miller_col == col_idx && column.selected_index == Some(entry_idx);
+                is_chosen.then(|| column.entries.get(entry_idx).map(|entry| entry.path.clone()))?
+            }
+            FinderHitTarget::ListRow(idx) | FinderHitTarget::IconCell(idx) => {
+                let is_chosen = tab.selection.len() == 1 && tab.selection.is_selected(idx);
+                is_chosen.then(|| tab.visible_entry(idx).map(|entry| entry.path.clone()))?
+            }
+            _ => None,
+        }
+    }
+
+    /// Files are held over a folder: it opens if they stay.
+    fn spring_over(&mut self, target: Option<&DropTarget>) {
+        let tab = self.model.active_tab();
+        let opens = target.filter(|target| {
+            let dir = target.destination_dir();
+            let is_ready = self.model.drive_for_path(dir).is_none_or(|disk| disk.state == DiskState::Ready);
+            is_ready
+                && match target {
+                    DropTarget::SidebarItem { .. }
+                    | DropTarget::EntryFolder { .. }
+                    | DropTarget::PathBarSegment { .. } => {
+                        tab.location.as_dir_path() != Some(dir)
+                            && !(target.is_the_trash() && tab.location == FinderLocation::Trash)
+                    }
+                    DropTarget::MillerFolder { col_idx, entry_idx, .. } => {
+                        tab.miller_columns.get(*col_idx).is_some_and(|col| col.selected_index != Some(*entry_idx))
+                    }
+                    DropTarget::MillerColumnBackground { .. } | DropTarget::Here { .. } => false,
+                }
+        });
+        let waits = match &self.wait {
+            Some(Wait { then: Later::Open(waits), .. }) => Some(waits),
+            _ => None,
+        };
+        if waits != opens {
+            self.wait = opens.map(|target| Wait { then: Later::Open(target.clone()), left: SPRING_DELAY });
+        }
+    }
+
+    /// The column whose edge files are held at (none is the list), and how fast it goes, in
+    /// pixels a second.
+    fn drag_at_an_edge(&self) -> Option<(Option<usize>, f32)> {
+        let drag = self.model.drag.as_ref().filter(|drag| drag.active)?;
+        let (x, y) = drag.cursor;
+        let view = self.layout.content_viewport;
+        if !view.contains(x, y) || self.layout.gallery.is_some() {
+            return None;
+        }
+        let reach = 30.0 * self.layout.scale;
+        let depth = if y < view.y + reach {
+            (y - view.y) / reach - 1.0
+        } else if y > view.bottom() - reach {
+            1.0 - (view.bottom() - y) / reach
+        } else {
+            return None;
+        };
+        let speed = depth * 900.0 * self.layout.scale;
+        let can_go = |offset: f32, most: f32| if speed < 0.0 { offset > 0.5 } else { offset < most - 0.5 };
+        if self.model.config.view_mode != ViewMode::Columns {
+            let scroll = &self.content_scroll;
+            return can_go(scroll.offset(), scroll.max_offset).then_some((None, speed));
+        }
+        let col_idx = self.layout.miller_columns.iter().find(|column| column.rect.contains(x, y))?.col_idx;
+        let scroll = &self.model.active_tab().miller_columns.get(col_idx)?.scroll;
+        can_go(scroll.offset(), scroll.max_offset).then_some((Some(col_idx), speed))
+    }
+
+    /// Lets time go by for what waits for it: the folder under what is dragged, the name that was
+    /// clicked, the list whose edge files are held at.
+    pub fn after_a_while(&mut self, dt: f32) -> Vec<FinderEffect> {
+        let mut effects = Vec::new();
+        if let Some((column, speed)) = self.drag_at_an_edge() {
+            let scroll = match column {
+                Some(col_idx) => self.model.active_tab_mut().miller_columns.get_mut(col_idx).map(|col| &mut col.scroll),
+                None => Some(&mut self.content_scroll),
+            };
+            if let Some(scroll) = scroll {
+                let to = scroll.offset() + speed * dt;
+                scroll.jump_to(to);
+                scroll.scrollbar_alpha = 1.0;
+            }
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::CONTENT);
+        }
+        let Some(wait) = &mut self.wait else {
+            return effects;
+        };
+        wait.left -= dt;
+        if wait.left > 0.0 {
+            return effects;
+        }
+        match self.wait.take().map(|wait| wait.then) {
+            Some(Later::Rename(path)) => {
+                let is_still = self.selected_paths_for_active_view() == [path];
+                if is_still && self.model.rename.is_none() && self.model.window_focused {
+                    self.start_inline_rename();
+                }
+            }
+            Some(Later::Open(DropTarget::MillerFolder { col_idx, entry_idx, .. })) => {
+                self.choose_in_column(col_idx, entry_idx, &mut effects);
+            }
+            Some(Later::Open(target)) => {
+                let is_the_trash = target.is_the_trash();
+                let dir = target.destination_dir().to_path_buf();
+                if let Some(drag) = &mut self.model.drag {
+                    drag.drop_target = None;
+                }
+                let to = if is_the_trash { FinderLocation::Trash } else { FinderLocation::Directory(dir) };
+                self.navigate_to(to, &mut effects);
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            None => {}
+        }
+        effects
+    }
+
+    /// Files of another window are held at a point of this one, or are no longer.
+    pub fn files_over(&mut self, at: Option<(f32, f32)>) {
+        let Some((x, y)) = at else {
+            if self.model.drag.take_if(|drag| drag.from_outside).is_some() {
+                self.wait = None;
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            return;
+        };
+        let drop_target = self.resolve_drop_target(x, y, &[]);
+        self.spring_over(drop_target.as_ref());
+        if self.model.drag.as_ref().is_none_or(|drag| drag.drop_target != drop_target) {
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+        self.model.drag = Some(DragState {
+            origin: (x, y),
+            cursor: (x, y),
+            active: true,
+            paths: Vec::new(),
+            source_dir: None,
+            label: String::new(),
+            copy_mode: true,
+            drop_target,
+            from_outside: true,
+        });
+    }
+
+    /// Whether what is let go of over the window goes to the Recycle Bin.
+    pub fn drops_go_to_the_trash(&self) -> bool {
+        let target = self.model.drag.as_ref().and_then(|drag| drag.drop_target.as_ref());
+        target.is_some_and(DropTarget::is_the_trash)
+    }
+
+    /// Where what is let go of over the window goes: the folder under it, or the one on show.
+    /// None of either is the Recycle Bin, which [`Self::drops_go_to_the_trash`] tells.
+    pub fn folder_for_a_drop(&self) -> Option<PathBuf> {
+        if self.drops_go_to_the_trash() {
+            return None;
+        }
+        let target = self.model.drag.as_ref().and_then(|drag| drag.drop_target.as_ref());
+        target.map(|target| target.destination_dir().to_path_buf()).or_else(|| self.current_writable_dir())
+    }
+
+    /// The folder on show, for `dragged` that comes from somewhere else.
+    fn here(&self, dragged: &[PathBuf]) -> Option<DropTarget> {
+        if self.model.config.view_mode == ViewMode::Columns {
+            return None;
+        }
+        let dir = self.current_writable_dir()?;
+        let stays = dragged.iter().any(|path| path.parent() == Some(&dir) || dir.starts_with(path));
+        (!stays).then_some(DropTarget::Here { dir })
+    }
+
     fn adjust_user_zoom(&mut self, delta: f32, effects: &mut Vec<FinderEffect>) {
         let next = self.model.config.user_zoom_scale + delta;
         self.set_user_zoom_scale(next, effects);
@@ -835,6 +1301,7 @@ impl FinderController {
         let prev_sidebar = self.sidebar_scroll.offset();
         let prev_content = self.content_scroll.offset();
         let prev_miller_x = self.miller_scroll_x.offset();
+        self.model.sync_grouping();
         self.layout = FinderLayout::compute(
             &self.model,
             self.viewport_width,
@@ -925,6 +1392,13 @@ impl FinderController {
 
     pub fn handle_input(&mut self, input: UiInput) -> Vec<FinderEffect> {
         let mut effects = Vec::new();
+        let lets_wait = matches!(
+            input,
+            UiInput::PointerMove { .. } | UiInput::PointerUp { .. } | UiInput::PointerLeave | UiInput::Resized { .. }
+        );
+        if !lets_wait {
+            self.wait = None;
+        }
         match input {
             UiInput::Resized {
                 width,
@@ -939,6 +1413,7 @@ impl FinderController {
                 self.mark_dirty(DirtyRegion::FULL);
             }
             UiInput::FocusChanged(focused) => {
+                self.in_front_since = focused.then(Instant::now);
                 let chrome_dirty = self.chrome.on_focus_changed(focused);
                 if chrome_dirty {
                     self.chrome_anim.sync_targets(&self.chrome);
@@ -981,11 +1456,14 @@ impl FinderController {
                     self.chrome_anim.sync_targets(&self.chrome);
                 }
                 if self.hovered != FinderHitTarget::None || chrome_dirty {
-                    self.hovered = FinderHitTarget::None;
-                    self.pressed = FinderHitTarget::None;
+                    let before = std::mem::replace(&mut self.hovered, FinderHitTarget::None);
+                    let pressed = std::mem::replace(&mut self.pressed, FinderHitTarget::None);
                     self.sidebar_physics.set_hovered(None);
                     self.cursor_shape = CursorShape::Arrow;
-                    self.mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::TOOLBAR).union(DirtyRegion::CONTENT));
+                    self.mark_hover(before, pressed);
+                    if chrome_dirty {
+                        self.mark_dirty(DirtyRegion::TRAFFIC_LIGHTS);
+                    }
                 }
             }
             UiInput::PointerMove { x, y, mods } => {
@@ -1016,6 +1494,7 @@ impl FinderController {
                 self.handle_char_input(ch, &mut effects);
             }
         }
+        keep_out_of_the_trash(&mut effects);
         effects
     }
 
@@ -1045,14 +1524,10 @@ impl FinderController {
                     start_width,
                 } => {
                     let delta = (x - start_x) / eff_scale;
-                    // Adjusting divider 0 widens/narrows Name by inversely adjusting Size or Kind
-                    if col_idx == 0 {
-                        // Shift column 1..3 slightly or adjust size column
-                        let next = (self.model.config.list_column_widths[1] - delta * 0.5).clamp(64.0, 240.0);
-                        self.model.config.list_column_widths[1] = next;
-                    } else if col_idx < 4 {
-                        self.model.config.list_column_widths[col_idx] =
-                            (start_width + delta).clamp(64.0, 360.0);
+                    // The name has what the others leave: its own divider takes from the next.
+                    let (at, width) = if col_idx == 0 { (1, start_width - delta) } else { (col_idx, start_width + delta) };
+                    if let Some(column) = self.layout.list_columns.get(at).map(|column| column.column) {
+                        self.model.config.set_list_column_width(column, width.clamp(64.0, 360.0));
                     }
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::CONTENT);
@@ -1066,6 +1541,7 @@ impl FinderController {
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::CONTENT);
                 }
+                ResizeDrag::IconSize => self.size_icons_at(x),
                 ResizeDrag::Scrollbar { grab_offset_y } => {
                     if let Some(thumb) = self.layout.scrollbar_thumb {
                         let track = self.layout.scrollbar_track;
@@ -1142,6 +1618,14 @@ impl FinderController {
                     return;
                 }
                 drag.drop_target = self.resolve_drop_target(x, y, &drag.paths);
+                self.pressed_name = None;
+                self.spring_over(drag.drop_target.as_ref());
+                // To another disk it is a copy, which Shift makes a move.
+                let leaves = drag.drop_target.as_ref().is_some_and(|target| {
+                    !target.is_the_trash()
+                        && drag.paths.iter().any(|path| is_another_disk(path, target.destination_dir()))
+                });
+                drag.copy_mode |= leaves && !mods.shift;
                 self.mark_dirty(DirtyRegion::FULL);
             }
             self.model.drag = Some(drag);
@@ -1167,22 +1651,19 @@ impl FinderController {
         };
 
         if next_hover != self.hovered || chrome_dirty {
-            let dirty = region_for_hit(self.hovered).union(region_for_hit(next_hover));
-            let dirty = if chrome_dirty {
-                dirty.union(DirtyRegion::TRAFFIC_LIGHTS)
-            } else {
-                dirty
-            };
-            self.hovered = next_hover;
+            let before = std::mem::replace(&mut self.hovered, next_hover);
             let sb_hover = match next_hover {
-                FinderHitTarget::SidebarItem {
-                    section_idx,
-                    item_idx,
-                } => Some(Some((section_idx, item_idx))),
+                FinderHitTarget::SidebarItem { section_idx, item_idx }
+                | FinderHitTarget::SidebarEject { section_idx, item_idx } => {
+                    Some(Some((section_idx, item_idx)))
+                }
                 _ => None,
             };
             self.sidebar_physics.set_hovered(sb_hover);
-            self.mark_dirty(dirty);
+            self.mark_hover(before, next_hover);
+            if chrome_dirty {
+                self.mark_dirty(DirtyRegion::TRAFFIC_LIGHTS);
+            }
         }
     }
 
@@ -1213,6 +1694,7 @@ impl FinderController {
                 FinderHitTarget::ToolbarViewIcons
                     | FinderHitTarget::ToolbarViewList
                     | FinderHitTarget::ToolbarViewColumns
+                    | FinderHitTarget::ToolbarViewGallery
             ) {
                 self.view_glide.set_held(true);
             }
@@ -1221,6 +1703,8 @@ impl FinderController {
                 self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::SIDEBAR));
             }
         }
+
+        let hit = self.through_the_stage(hit);
 
         // Keep inline rename active when clicking inside the item being renamed; commit when
         // clicking anywhere outside it.
@@ -1295,6 +1779,7 @@ impl FinderController {
         if is_release_activated(hit) {
             return;
         }
+        self.pressed_name = self.name_to_write(hit, x, y, mods);
         match hit {
             FinderHitTarget::BatchRenamePrimaryInput => {
                 if let Some(br) = self.model.batch_rename.as_mut() {
@@ -1325,10 +1810,11 @@ impl FinderController {
                 });
             }
             FinderHitTarget::ListColumnDivider(col_idx) => {
-                self.resize_drag = Some(ResizeDrag::ListColumn {
+                let column = self.layout.list_columns.get(col_idx.max(1)).map(|column| column.column);
+                self.resize_drag = column.map(|column| ResizeDrag::ListColumn {
                     col_idx,
                     start_x: x,
-                    start_width: self.model.config.list_column_widths[col_idx],
+                    start_width: self.model.config.list_column_width(column),
                 });
             }
             FinderHitTarget::MillerColumnDivider(_) => {
@@ -1364,6 +1850,10 @@ impl FinderController {
                 self.content_scroll.jump_to(rel * self.content_scroll.max_offset);
                 self.recompute_layout();
                 self.mark_dirty(DirtyRegion::CONTENT);
+            }
+            FinderHitTarget::IconSizeTrack => {
+                self.resize_drag = Some(ResizeDrag::IconSize);
+                self.size_icons_at(x);
             }
             FinderHitTarget::ToolbarDragArea => {}
             FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
@@ -1404,24 +1894,14 @@ impl FinderController {
                             label,
                             copy_mode: mods.ctrl,
                             drop_target: None,
+                            from_outside: false,
                         });
                     }
                     self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
                 }
             }
             FinderHitTarget::MillerRow { col_idx, entry_idx } => {
-                let tab_id = self.model.active_tab().id;
-                let next_dir = self
-                    .model
-                    .active_tab_mut()
-                    .select_miller_entry(col_idx, entry_idx);
-                if let Some(dir) = next_dir {
-                    effects.push(FinderEffect::LoadMillerColumn {
-                        tab_id,
-                        col_idx: col_idx + 1,
-                        dir,
-                    });
-                }
+                self.choose_in_column(col_idx, entry_idx, effects);
                 // Arm drag for Miller column entry
                 if let Some(entry) = self
                     .model
@@ -1446,19 +1926,15 @@ impl FinderController {
                         label: entry.name,
                         copy_mode: mods.ctrl,
                         drop_target: None,
+                        from_outside: false,
                     });
                 }
-                self.recompute_layout();
-                // Scroll horizontally to bring the new column or inspector into view.
-                let overflow = self.miller_scroll_x.max_offset;
-                if overflow > 0.0 {
-                    self.miller_scroll_x.scroll_by(overflow - self.miller_scroll_x.target());
-                }
-                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
             }
             FinderHitTarget::StatusActionButton => {
                 self.activate_status_action(effects);
             }
+            // The gallery always has a file to show.
+            FinderHitTarget::ContentEmpty | FinderHitTarget::GalleryStage if self.layout.gallery.is_some() => {}
             FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
                 self.model.active_tab_mut().selection.clear();
                 if matches!(self.model.config.view_mode, ViewMode::List | ViewMode::Icons) {
@@ -1578,7 +2054,7 @@ impl FinderController {
             FinderHitTarget::InspectorTagDot(idx) => {
                 if let Some(&color) = TagColor::ALL.get(idx) {
                     let paths = self.selected_paths_for_active_view();
-                    if !paths.is_empty() {
+                    if !paths.is_empty() && !has_trash(&paths) {
                         for p in &paths {
                             self.model.tag_store.toggle_tag(p, color);
                         }
@@ -1605,6 +2081,14 @@ impl FinderController {
                     self.navigate_to(loc, effects);
                 }
             }
+            FinderHitTarget::SidebarSection(section_idx) => self.fold_section(section_idx, effects),
+            FinderHitTarget::SidebarEject { section_idx, item_idx } => {
+                let sections = &self.model.sidebar_sections;
+                let item = sections.get(section_idx).and_then(|section| section.items.get(item_idx));
+                if let Some(root) = item.and_then(|item| item.location.as_dir_path()).map(PathBuf::from) {
+                    self.eject(root, effects);
+                }
+            }
             FinderHitTarget::ToolbarBack => {
                 self.navigate_back(effects);
             }
@@ -1619,6 +2103,9 @@ impl FinderController {
             }
             FinderHitTarget::ToolbarViewColumns => {
                 self.switch_view_mode(ViewMode::Columns, effects);
+            }
+            FinderHitTarget::ToolbarViewGallery => {
+                self.switch_view_mode(ViewMode::Gallery, effects);
             }
             FinderHitTarget::ToolbarActionShare => {
                 if let Some(entry) = self
@@ -1675,6 +2162,7 @@ impl FinderController {
                 self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
+            FinderHitTarget::StripButton(deed) => self.press_the_strip(deed, effects),
             FinderHitTarget::NewTabButton => {
                 let loc = self.model.active_tab().location.clone();
                 let tab_idx = self.model.open_new_tab(loc.clone());
@@ -1741,13 +2229,26 @@ impl FinderController {
             self.mark_dirty(DirtyRegion::CONTENT);
             return;
         }
+        let name = self.pressed_name.take();
         if let Some(drag) = self.model.drag.take() {
+            if !drag.active {
+                self.wait = name.map(|path| Wait { then: Later::Rename(path), left: RENAME_DELAY });
+            } else {
+                self.wait = None;
+            }
             if drag.active {
                 if let Some(target) = drag.drop_target {
                     let dst = target.destination_dir().to_path_buf();
                     let is_same_dir = drag.source_dir.as_deref() == Some(dst.as_path());
                     let is_self_drop = drag.paths.iter().any(|p| p == &dst);
-                    if !is_self_drop && (!is_same_dir || drag.copy_mode) {
+                    if target.is_the_trash() {
+                        match drag.paths.as_slice() {
+                            [disk] if disk.parent().is_none() => self.eject(disk.clone(), effects),
+                            _ => effects.push(FinderEffect::TrashItems(drag.paths)),
+                        }
+                    } else if has_trash(&drag.paths) {
+                        effects.push(FinderEffect::PutBack { files: drag.paths, into: Some(dst) });
+                    } else if !is_self_drop && (!is_same_dir || drag.copy_mode) {
                         if drag.copy_mode {
                             effects.push(FinderEffect::CopyItems {
                                 sources: drag.paths,
@@ -1781,6 +2282,46 @@ impl FinderController {
         }
     }
 
+    /// What is shown large in the gallery is the chosen file, as its picture in the row is.
+    fn through_the_stage(&self, hit: FinderHitTarget) -> FinderHitTarget {
+        match (hit, self.model.active_tab().selection.primary_index()) {
+            (FinderHitTarget::GalleryStage, Some(chosen)) => FinderHitTarget::IconCell(chosen),
+            _ => hit,
+        }
+    }
+
+    /// Has the gallery show the chosen file, the first one with none chosen. Returns the file
+    /// when what is in it has to be read.
+    pub fn follow_gallery(&mut self) -> Option<FileEntry> {
+        if self.model.config.view_mode != ViewMode::Gallery {
+            self.model.gallery = None;
+            return None;
+        }
+        let tab = self.model.active_tab_mut();
+        if tab.selection.is_empty() && tab.visible_len() > 0 {
+            tab.selection.select_only(0);
+            self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+        }
+        let chosen = self.model.active_tab().active_entry_for_view(ViewMode::Gallery);
+        let shown = self.model.gallery.as_ref().map(|shown| &shown.entry);
+        let is_the_same = |a: &FileEntry, b: &FileEntry| {
+            a.path == b.path && a.modified_unix_secs == b.modified_unix_secs && a.size_bytes == b.size_bytes
+        };
+        match (chosen, shown) {
+            (Some(chosen), Some(shown)) if is_the_same(chosen, shown) => return None,
+            (None, None) => return None,
+            _ => {}
+        }
+        let chosen = chosen.cloned();
+        self.model.gallery = chosen.clone().map(|entry| QuickLookState {
+            entry,
+            content: QuickLookContent::Loading,
+            scroll_y: 0.0,
+        });
+        self.mark_dirty(DirtyRegion::CONTENT);
+        chosen
+    }
+
     fn handle_double_click(
         &mut self,
         x: f32,
@@ -1788,7 +2329,7 @@ impl FinderController {
         _mods: Modifiers,
         effects: &mut Vec<FinderEffect>,
     ) {
-        let hit = hit_test(&self.layout, x, y);
+        let hit = self.through_the_stage(hit_test(&self.layout, x, y));
         match hit {
             FinderHitTarget::ToolbarDragArea => {
                 effects.push(FinderEffect::ToggleMaximizeWindow);
@@ -1869,23 +2410,23 @@ impl FinderController {
                     });
                 }
             }
-            FinderHitTarget::SidebarItem {
-                section_idx,
-                item_idx,
-            } => {
-                if let Some(item) = self
-                    .model
-                    .sidebar_sections
-                    .get(section_idx)
-                    .and_then(|s| s.items.get(item_idx))
-                    && item.id.starts_with("fav:pin:")
-                    && let Some(dir) = item.location.as_dir_path().map(PathBuf::from)
-                {
-                    effects.push(FinderEffect::ShowContextMenu {
-                        kind: ContextMenuKind::SidebarFavorite { path: dir },
-                        window_x: x,
-                        window_y: y,
-                    });
+            FinderHitTarget::SidebarItem { section_idx, item_idx }
+            | FinderHitTarget::SidebarEject { section_idx, item_idx } => {
+                let item = self.model.sidebar_sections.get(section_idx).and_then(|s| s.items.get(item_idx));
+                let kind = item.and_then(|item| match &item.location {
+                    FinderLocation::Search { root, query, filter } => {
+                        let search = SavedSearch { root: root.clone(), query: query.clone(), filter: *filter };
+                        let at = self.model.config.saved_searches.iter().position(|one| *one == search)?;
+                        Some(ContextMenuKind::SavedSearch { at: u8::try_from(at).ok()? })
+                    }
+                    FinderLocation::Trash => Some(ContextMenuKind::SidebarTrash),
+                    location => {
+                        let path = location.as_dir_path()?.to_path_buf();
+                        Some(ContextMenuKind::SidebarFavorite { path })
+                    }
+                });
+                if let Some(kind) = kind {
+                    effects.push(FinderEffect::ShowContextMenu { kind, window_x: x, window_y: y });
                 }
             }
             FinderHitTarget::PathBarSegment(seg_idx) => {
@@ -1971,6 +2512,22 @@ impl FinderController {
                     return;
                 }
             }
+            return;
+        }
+
+        if let Some(gallery) = self.layout.gallery {
+            if let Some(shown) = &mut self.model.gallery
+                && let QuickLookContent::Text { lines, .. } = &shown.content
+                && gallery.stage.contains(x, y)
+            {
+                let most = (lines.len() as f32 * 18.0 * ui_scale - gallery.stage.height * 0.8).max(0.0);
+                shown.scroll_y = (shown.scroll_y - delta_y * 48.0).clamp(0.0, most);
+                self.mark_content_part(gallery.stage);
+                return;
+            }
+            let along = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
+            self.miller_scroll_x.scroll_by(along * 68.0 * ui_scale);
+            self.mark_content_part(gallery.strip);
             return;
         }
 
@@ -2118,16 +2675,20 @@ impl FinderController {
                 }
                 KeyCode::Enter => {
                     let query = self.model.active_tab().search_query.text().trim().to_string();
-                    if !query.is_empty()
-                        && let Some(root) = self.current_search_root()
-                    {
-                        let tab_id = self.model.active_tab().id;
-                        self.model.active_tab_mut().search_active = false;
-                        self.model.active_tab_mut().navigate_to(FinderLocation::Search {
-                            root: root.clone(),
-                            query: query.clone(),
-                        });
-                        effects.push(FinderEffect::StartRecursiveSearch { tab_id, root, query });
+                    if !query.is_empty() {
+                        let root = self.current_search_root();
+                        let tab = self.model.active_tab_mut();
+                        let filter = match tab.location {
+                            FinderLocation::Search { filter, .. } => filter,
+                            _ => SearchFilter::default(),
+                        };
+                        tab.search_active = false;
+                        tab.search_home = (!root.as_os_str().is_empty()).then(|| root.clone());
+                        let location = FinderLocation::Search { root, query, filter };
+                        tab.navigate_to(location.clone());
+                        let tab_id = tab.id;
+                        self.content_scroll.jump_to(0.0);
+                        effects.push(FinderEffect::LoadLocation { tab_id, location });
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::FULL);
                     }
@@ -2192,7 +2753,7 @@ impl FinderController {
                 }
                 KeyCode::Left | KeyCode::Right => {
                     let delta = if key == KeyCode::Left { -1 } else { 1 };
-                    self.move_selection_linear(delta, false);
+                    self.move_selection_linear(delta, false, effects);
                     if let Some(entry) = self
                         .model
                         .active_tab()
@@ -2245,6 +2806,11 @@ impl FinderController {
                 return;
             }
             _ => {}
+        }
+
+        if let Some(command) = self.command_for(key, mods) {
+            effects.push(FinderEffect::Run(command));
+            return;
         }
 
         if mods.alt && !mods.ctrl {
@@ -2351,14 +2917,7 @@ impl FinderController {
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     let loc = self.model.active_tab().location.clone();
-                    let tab_idx = self.model.open_new_tab(loc.clone());
-                    let tab_id = self.model.tabs[tab_idx].id;
-                    effects.push(FinderEffect::LoadLocation {
-                        tab_id,
-                        location: loc,
-                    });
-                    self.recompute_layout();
-                    self.mark_dirty(DirtyRegion::FULL);
+                    self.open_tab(loc, effects);
                     return;
                 }
                 KeyCode::Char('w') | KeyCode::Char('W') => {
@@ -2373,16 +2932,8 @@ impl FinderController {
                 KeyCode::Tab => {
                     if self.model.tabs.len() > 1 {
                         let len = self.model.tabs.len();
-                        self.model.active_tab = if mods.shift {
-                            (self.model.active_tab + len - 1) % len
-                        } else {
-                            (self.model.active_tab + 1) % len
-                        };
-                        self.pending_scroll_restore = None;
-                        self.pending_selection_restore = None;
-                        self.content_scroll.jump_to(0.0);
-                        self.recompute_layout();
-                        self.mark_dirty(DirtyRegion::FULL);
+                        let step = if mods.shift { len - 1 } else { 1 };
+                        self.show_tab((self.model.active_tab + step) % len);
                     }
                     return;
                 }
@@ -2396,6 +2947,10 @@ impl FinderController {
                 }
                 KeyCode::Char('3') => {
                     self.switch_view_mode(ViewMode::Columns, effects);
+                    return;
+                }
+                KeyCode::Char('4') => {
+                    self.switch_view_mode(ViewMode::Gallery, effects);
                     return;
                 }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
@@ -2464,16 +3019,18 @@ impl FinderController {
                             FinderFocus::ToolbarViewIcons
                                 | FinderFocus::ToolbarViewList
                                 | FinderFocus::ToolbarViewColumns
+                                | FinderFocus::ToolbarViewGallery
                         ) =>
                     {
                         let modes = [
                             FinderFocus::ToolbarViewIcons,
                             FinderFocus::ToolbarViewList,
                             FinderFocus::ToolbarViewColumns,
+                            FinderFocus::ToolbarViewGallery,
                         ];
                         let cur = modes.iter().position(|&m| m == self.focus).unwrap_or(0) as isize;
                         let delta = if key == KeyCode::Right { 1 } else { -1 };
-                        self.focus = modes[(cur + delta).rem_euclid(3) as usize];
+                        self.focus = modes[(cur + delta).rem_euclid(modes.len() as isize) as usize];
                         self.mark_dirty(DirtyRegion::TOOLBAR);
                         return;
                     }
@@ -2531,13 +3088,22 @@ impl FinderController {
             KeyCode::F5 => {
                 self.reload_active_tab(effects);
             }
+            KeyCode::Backspace if mods.ctrl && mods.shift => effects.push(FinderEffect::EmptyTrash),
+            KeyCode::Backspace if mods.ctrl => {
+                let paths = self.selected_paths_for_active_view();
+                if has_trash(&paths) {
+                    effects.push(FinderEffect::PutBack { files: paths, into: None });
+                } else if !paths.is_empty() && !has_disk(&paths) {
+                    effects.push(FinderEffect::TrashItems(paths));
+                }
+            }
             KeyCode::Backspace => {
                 self.navigate_up(effects);
             }
             KeyCode::Delete => {
                 let paths = self.selected_paths_for_active_view();
-                if !paths.is_empty() {
-                    if mods.shift {
+                if !paths.is_empty() && !has_disk(&paths) {
+                    if mods.shift || has_trash(&paths) {
                         effects.push(FinderEffect::DeletePermanent(paths));
                     } else {
                         effects.push(FinderEffect::TrashItems(paths));
@@ -2556,26 +3122,16 @@ impl FinderController {
             }
             KeyCode::Up => {
                 self.clear_typeahead();
-                let delta = if self.model.config.view_mode == ViewMode::Icons {
-                    -(self.layout.icon_grid_cols.max(1) as isize)
-                } else {
-                    -1
-                };
-                self.move_selection_linear(delta, mods.shift);
+                self.move_selection_linear(self.row_step(false), mods.shift, effects);
             }
             KeyCode::Down => {
                 self.clear_typeahead();
-                let delta = if self.model.config.view_mode == ViewMode::Icons {
-                    self.layout.icon_grid_cols.max(1) as isize
-                } else {
-                    1
-                };
-                self.move_selection_linear(delta, mods.shift);
+                self.move_selection_linear(self.row_step(true), mods.shift, effects);
             }
             KeyCode::Left => {
                 self.clear_typeahead();
-                if self.model.config.view_mode == ViewMode::Icons {
-                    self.move_selection_linear(-1, mods.shift);
+                if matches!(self.model.config.view_mode, ViewMode::Icons | ViewMode::Gallery) {
+                    self.move_selection_linear(-1, mods.shift, effects);
                 } else if self.model.config.view_mode == ViewMode::Columns {
                     let tab = self.model.active_tab_mut();
                     tab.active_miller_col = tab.active_miller_col.saturating_sub(1);
@@ -2584,8 +3140,8 @@ impl FinderController {
             }
             KeyCode::Right => {
                 self.clear_typeahead();
-                if self.model.config.view_mode == ViewMode::Icons {
-                    self.move_selection_linear(1, mods.shift);
+                if matches!(self.model.config.view_mode, ViewMode::Icons | ViewMode::Gallery) {
+                    self.move_selection_linear(1, mods.shift, effects);
                 } else if self.model.config.view_mode == ViewMode::Columns {
                     let tab = self.model.active_tab_mut();
                     if tab.active_miller_col + 1 < tab.miller_columns.len() {
@@ -2610,28 +3166,21 @@ impl FinderController {
             }
             KeyCode::Home if self.model.active_tab().visible_len() > 0 => {
                 self.model.active_tab_mut().selection.select_only(0);
-                self.content_scroll.ensure_visible(
-                    0.0,
-                    self.layout.row_height,
-                    self.layout.content_viewport.height,
-                );
+                self.scroll_to_file(0);
+                self.recompute_layout();
                 self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
             }
             KeyCode::End => {
                 let n = self.model.active_tab().visible_len();
                 if n > 0 {
                     self.model.active_tab_mut().selection.select_only(n - 1);
-                    let item_end = (n as f32) * self.layout.row_height;
-                    self.content_scroll.ensure_visible(
-                        item_end - self.layout.row_height,
-                        item_end,
-                        self.layout.content_viewport.height,
-                    );
+                    self.scroll_to_file(n - 1);
+                    self.recompute_layout();
                     self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
                 }
             }
-            KeyCode::PageUp => self.move_selection_linear(-12, mods.shift),
-            KeyCode::PageDown => self.move_selection_linear(12, mods.shift),
+            KeyCode::PageUp => self.move_selection_linear(-12, mods.shift, effects),
+            KeyCode::PageDown => self.move_selection_linear(12, mods.shift, effects),
             KeyCode::Escape => {
                 self.clear_typeahead();
                 self.model.active_tab_mut().selection.clear();
@@ -2661,6 +3210,7 @@ impl FinderController {
         } else if matches!(
             col,
             finder_core::SortColumn::DateAdded
+                | finder_core::SortColumn::LastOpened
                 | finder_core::SortColumn::Modified
                 | finder_core::SortColumn::Size
         ) {
@@ -2870,6 +3420,27 @@ impl FinderController {
         false
     }
 
+    /// Chooses a file of a column: what a folder has opens in the next one.
+    fn choose_in_column(&mut self, col_idx: usize, entry_idx: usize, effects: &mut Vec<FinderEffect>) {
+        let tab_id = self.model.active_tab().id;
+        if let Some(dir) = self.model.active_tab_mut().select_miller_entry(col_idx, entry_idx) {
+            effects.push(FinderEffect::LoadMillerColumn { tab_id, col_idx: col_idx + 1, dir });
+        }
+        self.recompute_layout();
+        let row = self.layout.miller_row_height;
+        let height = self.layout.content_viewport.height;
+        if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
+            let top = entry_idx as f32 * row;
+            col.scroll.ensure_visible(top, top + row + 10.0, height);
+        }
+        // The new column, or what is known of the file, comes into view.
+        let overflow = self.miller_scroll_x.max_offset;
+        if overflow > 0.0 {
+            self.miller_scroll_x.scroll_by(overflow - self.miller_scroll_x.target());
+        }
+        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+    }
+
     /// Applies any saved scroll position and selection once the active tab finishes loading.
     pub fn apply_pending_scroll_restore(&mut self) {
         let active_id = self.model.active_tab().id;
@@ -2930,26 +3501,32 @@ impl FinderController {
     /// inline rename on a newly created folder), without jumping if it is already in view.
     pub fn ensure_entry_visible(&mut self, vis_idx: usize) {
         match self.model.config.view_mode {
-            ViewMode::List => {
-                let y0 = (vis_idx as f32) * self.layout.row_height;
-                self.content_scroll.ensure_visible(
-                    y0,
-                    y0 + self.layout.row_height + 4.0,
-                    self.layout.content_viewport.height,
-                );
-            }
-            ViewMode::Icons => {
-                let row = vis_idx / self.layout.icon_grid_cols.max(1);
-                let y0 = (row as f32) * self.layout.icon_cell_height;
-                self.content_scroll.ensure_visible(
-                    y0,
-                    y0 + self.layout.icon_cell_height + 12.0,
-                    self.layout.content_viewport.height,
-                );
-            }
+            ViewMode::List | ViewMode::Icons | ViewMode::Gallery => self.scroll_to_file(vis_idx),
             ViewMode::Columns => return,
         }
         self.recompute_layout();
+    }
+
+    /// Scrolls the list or the icons as little as it takes for a file to be in sight, with the
+    /// heading over the first of a group.
+    fn scroll_to_file(&mut self, vis_idx: usize) {
+        if let Some(gallery) = self.layout.gallery {
+            // In the middle, with what comes before and after it.
+            let middle = gallery.place_of(vis_idx) + (gallery.cell - gallery.strip.width) * 0.5;
+            self.miller_scroll_x.scroll_by(middle - self.miller_scroll_x.target());
+            return;
+        }
+        let view = self.model.config.view_mode;
+        let (top, bottom) = self.layout.span_of(view, vis_idx);
+        let room = if view == ViewMode::Icons { 12.0 } else { 4.0 };
+        let is_first = !self.model.active_tab().groups.is_empty()
+            && self.model.active_tab().groups.iter().any(|group| group.start == vis_idx);
+        let heading = if is_first { 30.0 * self.layout.scale } else { 0.0 };
+        self.content_scroll.ensure_visible(
+            (top - heading).max(0.0),
+            bottom + room,
+            self.layout.content_viewport.height,
+        );
     }
 
     pub fn open_go_to_folder(&mut self, effects: &mut Vec<FinderEffect>) {
@@ -3024,16 +3601,58 @@ impl FinderController {
         }
     }
 
+    /// Whether what is on show is in the Recycle Bin.
+    pub fn is_the_trash_on_show(&self) -> bool {
+        self.model.active_tab().location == FinderLocation::Trash
+    }
+
+    fn do_in_the_trash(&mut self, kind: InspectorActionKind, effects: &mut Vec<FinderEffect>) {
+        let files = self.selected_paths_for_active_view();
+        match kind {
+            InspectorActionKind::QuickLook => {
+                let view = self.model.config.view_mode;
+                if let Some(entry) = self.model.active_tab().active_entry_for_view(view).cloned() {
+                    self.open_quick_look_for(entry, effects);
+                }
+            }
+            InspectorActionKind::Open => effects.push(FinderEffect::PutBack { files, into: None }),
+            InspectorActionKind::CopyPath => effects.push(FinderEffect::DeletePermanent(files)),
+            InspectorActionKind::Reveal => effects.push(FinderEffect::EmptyTrash),
+        }
+    }
+
+    /// What the buttons of the preview pane say, where there is more than one file or they are in
+    /// the Recycle Bin.
+    pub fn inspector_deeds(&self) -> [(InspectorActionKind, &'static str); 4] {
+        use InspectorActionKind as Kind;
+        let t = finder_strings();
+        if self.is_the_trash_on_show() {
+            return [
+                (Kind::QuickLook, t.inspector_quick_look),
+                (Kind::Open, t.put_back),
+                (Kind::CopyPath, t.delete_word),
+                (Kind::Reveal, t.empty),
+            ];
+        }
+        [
+            (Kind::QuickLook, t.rename_btn),
+            (Kind::Open, t.duplicate),
+            (Kind::CopyPath, t.inspector_copy_path),
+            (Kind::Reveal, t.move_to_trash),
+        ]
+    }
+
     fn trigger_inspector_action(&mut self, kind: InspectorActionKind, effects: &mut Vec<FinderEffect>) {
         let selected_count = self.model.active_tab().selection.len();
         if selected_count >= 2 && self.model.config.view_mode != ViewMode::Columns {
             match kind {
+                _ if self.is_the_trash_on_show() => self.do_in_the_trash(kind, effects),
                 InspectorActionKind::QuickLook => self.start_batch_rename(),
                 InspectorActionKind::Open => self.duplicate_selected(effects),
                 InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
                 InspectorActionKind::Reveal => {
                     let paths = self.selected_paths_for_active_view();
-                    if !paths.is_empty() {
+                    if !paths.is_empty() && !has_disk(&paths) {
                         effects.push(FinderEffect::TrashItems(paths));
                     }
                 }
@@ -3049,6 +3668,7 @@ impl FinderController {
             return;
         };
         match kind {
+            _ if self.is_the_trash_on_show() => self.do_in_the_trash(kind, effects),
             InspectorActionKind::QuickLook => self.open_quick_look_for(entry, effects),
             InspectorActionKind::Open => self.activate_entry(&entry, effects),
             InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
@@ -3082,6 +3702,12 @@ impl FinderController {
     }
 
     pub fn navigate_to(&mut self, loc: FinderLocation, effects: &mut Vec<FinderEffect>) {
+        if let Some(disk) = loc.as_dir_path().and_then(|path| self.model.drive_for_path(path))
+            && disk.state == DiskState::Locked
+        {
+            effects.push(FinderEffect::UnlockDisk(disk.root_path.clone()));
+            return;
+        }
         let is_network = loc
             .as_dir_path()
             .is_some_and(|p| self.model.is_network_path(p));
@@ -3092,6 +3718,9 @@ impl FinderController {
         });
 
         let cur_scroll = self.content_scroll.offset();
+        if let Some(folder) = loc.as_dir_path() {
+            self.model.config.note_recent_folder(folder);
+        }
         let tab = self.model.active_tab_mut();
         if !matches!(loc, FinderLocation::Search { .. }) {
             tab.search_query.set_text("");
@@ -3235,12 +3864,21 @@ impl FinderController {
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             self.recompute_layout();
+            // What was chosen is still in view.
+            if mode != ViewMode::Columns
+                && let Some(chosen) = self.model.active_tab().selection.primary_index()
+            {
+                self.scroll_to_file(chosen);
+            }
             self.mark_dirty(DirtyRegion::FULL);
             effects.push(FinderEffect::SaveConfig);
         }
     }
 
     pub fn start_inline_rename(&mut self) {
+        if has_trash(&self.selected_paths_for_active_view()) {
+            return;
+        }
         let mode = self.model.config.view_mode;
         let target = match mode {
             ViewMode::Columns => {
@@ -3252,7 +3890,7 @@ impl FinderController {
                         Some((idx, col.entries.get(idx)?.clone()))
                     })
             }
-            ViewMode::Icons | ViewMode::List => self
+            ViewMode::Icons | ViewMode::List | ViewMode::Gallery => self
                 .model
                 .active_tab()
                 .selection
@@ -3265,14 +3903,24 @@ impl FinderController {
                 }),
         };
         if let Some((idx, entry)) = target
-            && entry.kind != finder_core::FileKind::Drive
         {
-            self.model.rename = Some(RenameState::for_entry(idx, &entry));
+            let mut named = entry;
+            if named.path.parent().is_none() {
+                // Without its letter, which is not part of the name.
+                match self.model.disk_at(&named.path).filter(|disk| can_be_named(disk)) {
+                    Some(disk) => named.name.clone_from(&disk.label),
+                    None => return,
+                }
+            }
+            self.model.rename = Some(RenameState::for_entry(idx, &named));
             self.mark_dirty(DirtyRegion::CONTENT);
         }
     }
 
     pub fn start_batch_rename(&mut self) {
+        if has_trash(&self.selected_paths_for_active_view()) {
+            return;
+        }
         let selected = self.model.active_tab().selected_entries();
         if let Some(state) = BatchRenameState::from_entries(&selected) {
             self.model.rename = None;
@@ -3317,7 +3965,7 @@ impl FinderController {
 
     pub fn duplicate_selected(&mut self, effects: &mut Vec<FinderEffect>) {
         let paths = self.selected_paths_for_active_view();
-        if !paths.is_empty() {
+        if !paths.is_empty() && !has_disk(&paths) {
             effects.push(FinderEffect::DuplicateItems { sources: paths });
         }
     }
@@ -3342,9 +3990,66 @@ impl FinderController {
         }
     }
 
+    /// Asks for the disk at `root` to be ejected, once.
+    fn sidebar_item(&self, section_idx: usize, item_idx: usize) -> Option<&finder_core::SidebarItem> {
+        self.model.sidebar_sections.get(section_idx)?.items.get(item_idx)
+    }
+
+    /// Whether the disk at `root` comes out and is not on its way.
+    fn can_eject(&self, root: &std::path::Path) -> bool {
+        self.model.disk_at(root).is_some_and(|disk| disk.kind.ejects())
+            && !self.model.ejecting.iter().any(|ejecting| ejecting == root)
+    }
+
+    pub fn eject(&mut self, root: PathBuf, effects: &mut Vec<FinderEffect>) {
+        if !self.model.ejecting.contains(&root) {
+            self.model.ejecting.push(root.clone());
+            self.mark_dirty(DirtyRegion::SIDEBAR);
+            effects.push(FinderEffect::Eject(root));
+        }
+    }
+
+    /// The disks that are in are no longer `before`: the tabs on one that is gone go to the
+    /// computer, and those that show the computer's disks look again.
+    pub fn disks_changed(&mut self, before: &[PathBuf], effects: &mut Vec<FinderEffect>) {
+        let now: Vec<PathBuf> = self.model.drives.iter().map(|disk| disk.root_path.clone()).collect();
+        if before.is_empty() || now == before {
+            return;
+        }
+        for at in 0..self.model.tabs.len() {
+            let tab = &self.model.tabs[at];
+            let folder = match &tab.location {
+                FinderLocation::Search { root, .. } => Some(root.as_path()),
+                location => location.as_dir_path(),
+            };
+            let lost = folder.is_some_and(|folder| {
+                before.iter().any(|root| !now.contains(root) && folder.starts_with(root))
+            });
+            if at == self.model.active_tab {
+                if lost {
+                    self.navigate_to(FinderLocation::ThisPc, effects);
+                } else if tab.location == FinderLocation::ThisPc {
+                    self.reload_active_tab(effects);
+                }
+            } else if lost || tab.location == FinderLocation::ThisPc {
+                let tab = &mut self.model.tabs[at];
+                tab.location = FinderLocation::ThisPc;
+                let (tab_id, location) = (tab.id, FinderLocation::ThisPc);
+                effects.push(FinderEffect::LoadLocation { tab_id, location });
+            }
+        }
+    }
+
     pub fn commit_rename(&mut self, effects: &mut Vec<FinderEffect>) {
         if let Some(rename) = self.model.rename.take() {
             let trimmed = rename.text().trim().to_string();
+            if let Some(disk) = self.model.disk_at(&rename.target_path) {
+                if !trimmed.is_empty() && trimmed != disk.label {
+                    effects.push(FinderEffect::RenameDisk { root: rename.target_path, name: trimmed });
+                }
+                self.mark_dirty(DirtyRegion::CONTENT);
+                return;
+            }
             let orig_name = rename
                 .target_path
                 .file_name()
@@ -3389,6 +4094,11 @@ impl FinderController {
     }
 
     fn activate_entry(&mut self, entry: &FileEntry, effects: &mut Vec<FinderEffect>) {
+        // What is in the Recycle Bin is only looked at: a program would keep writing to it there.
+        if is_in_the_trash(&entry.path) {
+            self.open_quick_look_for(entry.clone(), effects);
+            return;
+        }
         if entry.is_dir {
             self.navigate_to(FinderLocation::Directory(entry.path.clone()), effects);
         } else {
@@ -3396,16 +4106,34 @@ impl FinderController {
         }
     }
 
-    fn move_selection_linear(&mut self, delta: isize, extend: bool) {
+    /// How many files away the one under (or over) the selected one is.
+    fn row_step(&self, down: bool) -> isize {
+        let step = match (self.model.config.view_mode, self.model.active_tab().selection.lead) {
+            (ViewMode::Icons, Some(lead)) => self.layout.icon_row_step(lead, down),
+            (ViewMode::Icons, None) => self.layout.icon_grid_cols.max(1),
+            _ => 1,
+        };
+        if down { step as isize } else { -(step as isize) }
+    }
+
+    fn move_selection_linear(&mut self, delta: isize, extend: bool, effects: &mut Vec<FinderEffect>) {
         if self.model.config.view_mode == ViewMode::Columns {
             let col_idx = self.model.active_tab().active_miller_col;
-            if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx)
-                && !col.entries.is_empty()
-            {
-                let cur = col.selected_index.unwrap_or(0) as isize;
-                let next = (cur + delta).clamp(0, (col.entries.len() - 1) as isize) as usize;
-                col.selected_index = Some(next);
-                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            let Some(col) = self.model.active_tab().miller_columns.get(col_idx) else {
+                return;
+            };
+            if col.entries.is_empty() {
+                return;
+            }
+            let last = col.entries.len() as isize - 1;
+            // With nothing chosen the first press is at an end, as in the other views.
+            let next = match col.selected_index {
+                Some(cur) => (cur as isize + delta).clamp(0, last),
+                None if delta >= 0 => 0,
+                None => last,
+            };
+            if col.selected_index != Some(next as usize) {
+                self.choose_in_column(col_idx, next as usize, effects);
             }
             return;
         }
@@ -3429,6 +4157,14 @@ impl FinderController {
                 }
             }
         };
+        let selected = &self.model.active_tab().selection;
+        // One file for another: nothing else looks different, unless the preview shows it.
+        let before = selected.primary_index();
+        let is_a_step = !extend
+            && selected.len() <= 1
+            && self.layout.preview_inspector.is_none()
+            && self.layout.gallery.is_none();
+        let scrollbar_alpha = self.content_scroll.scrollbar_alpha;
         if extend {
             self.model
                 .active_tab_mut()
@@ -3439,27 +4175,23 @@ impl FinderController {
         }
         // Keep selection visible inside scroll viewport
         match self.model.config.view_mode {
-            ViewMode::List => {
-                let y0 = (next as f32) * self.layout.row_height;
-                self.content_scroll.ensure_visible(
-                    y0,
-                    y0 + self.layout.row_height + 4.0,
-                    self.layout.content_viewport.height,
-                );
-            }
-            ViewMode::Icons => {
-                let row = next / self.layout.icon_grid_cols.max(1);
-                let y0 = (row as f32) * self.layout.icon_cell_height;
-                self.content_scroll.ensure_visible(
-                    y0,
-                    y0 + self.layout.icon_cell_height + 12.0,
-                    self.layout.content_viewport.height,
-                );
-            }
+            ViewMode::List | ViewMode::Icons | ViewMode::Gallery => self.scroll_to_file(next),
             ViewMode::Columns => {}
         }
         self.recompute_layout();
-        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+        self.mark_dirty(DirtyRegion::STATUS);
+        if !is_a_step {
+            self.mark_dirty(DirtyRegion::CONTENT);
+            return;
+        }
+        for idx in before.into_iter().chain([next]) {
+            if let Some(part) = self.selected_part(idx) {
+                self.mark_content_part(part);
+            }
+        }
+        if self.content_scroll.scrollbar_alpha != scrollbar_alpha {
+            self.mark_content_part(scrollbar_strip(self.layout.content_viewport, self.layout.scale));
+        }
     }
 
     fn update_marquee_selection(&mut self, marquee: RectF) {
@@ -3479,18 +4211,38 @@ impl FinderController {
                     }
                 }
             }
-            ViewMode::Columns => {}
+            ViewMode::Columns | ViewMode::Gallery => {}
         }
         self.model.active_tab_mut().selection.set_indices(hit_indices);
     }
 
     fn resolve_drop_target(&self, x: f32, y: f32, dragged: &[PathBuf]) -> Option<DropTarget> {
+        let target = self.folder_under(x, y, dragged)?;
+        // Nothing is put into a folder that was thrown away, nor what is in the bin into the bin.
+        let refuses = is_in_the_trash(target.destination_dir()) || target.is_the_trash() && has_trash(dragged);
+        (!refuses).then_some(target)
+    }
+
+    fn folder_under(&self, x: f32, y: f32, dragged: &[PathBuf]) -> Option<DropTarget> {
         let hit = hit_test(&self.layout, x, y);
+        // A disk goes to the bin to be ejected.
+        let is_a_disk = has_disk(dragged);
+        if let FinderHitTarget::SidebarItem { section_idx, item_idx } = hit
+            && self.sidebar_item(section_idx, item_idx)?.location == FinderLocation::Trash
+        {
+            let goes = !is_a_disk || matches!(dragged, [disk] if self.can_eject(disk));
+            return goes.then(|| DropTarget::SidebarItem { section_idx, item_idx, dir: PathBuf::new() });
+        }
+        // All that is on a disk is not copied by letting go of the mouse in the wrong place.
+        if is_a_disk {
+            return None;
+        }
+        if self.is_the_trash_on_show() && self.layout.content_viewport.contains(x, y) {
+            return Some(DropTarget::Here { dir: PathBuf::new() });
+        }
         match hit {
-            FinderHitTarget::SidebarItem {
-                section_idx,
-                item_idx,
-            } => {
+            FinderHitTarget::SidebarItem { section_idx, item_idx }
+            | FinderHitTarget::SidebarEject { section_idx, item_idx } => {
                 let item = self
                     .model
                     .sidebar_sections
@@ -3509,8 +4261,11 @@ impl FinderController {
             }
             FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
                 let entry = self.model.active_tab().visible_entry(vis_idx)?;
-                if !entry.is_dir || dragged.iter().any(|p| p == &entry.path) {
+                if dragged.iter().any(|p| p == &entry.path) {
                     return None;
+                }
+                if !entry.is_dir {
+                    return self.here(dragged);
                 }
                 Some(DropTarget::EntryFolder {
                     entry_idx: vis_idx,
@@ -3551,6 +4306,7 @@ impl FinderController {
                 }
                 Some(DropTarget::PathBarSegment { seg_idx, dir })
             }
+            FinderHitTarget::ContentEmpty | FinderHitTarget::GalleryStage => self.here(dragged),
             _ => None,
         }
     }
@@ -3563,7 +4319,7 @@ impl FinderController {
                 .active_entry_for_view(ViewMode::Columns)
                 .map(|e| vec![e.path.clone()])
                 .unwrap_or_default(),
-            ViewMode::List | ViewMode::Icons => self
+            ViewMode::List | ViewMode::Icons | ViewMode::Gallery => self
                 .model
                 .active_tab()
                 .selected_entries()
@@ -3580,40 +4336,187 @@ impl FinderController {
                 .active_tab()
                 .miller_columns
                 .get(self.model.active_tab().active_miller_col)
-                .map(|c| c.path.clone());
+                .map(|c| c.path.clone())
+                .filter(|dir| self.takes_files(dir));
         }
         self.model
             .active_tab()
             .location
             .as_dir_path()
             .map(PathBuf::from)
+            .filter(|dir| self.takes_files(dir))
     }
 
-    fn current_search_root(&self) -> Option<PathBuf> {
+    /// Nothing is put on a disc or on a disk image, which are only read.
+    fn takes_files(&self, dir: &std::path::Path) -> bool {
+        !is_in_the_trash(dir) && !self.model.drive_for_path(dir).is_some_and(|disk| disk.read_only)
+    }
+
+    /// The folder a search starts in, or an empty path for all the disks.
+    fn current_search_root(&self) -> PathBuf {
         match &self.model.active_tab().location {
-            FinderLocation::Directory(p) => Some(p.clone()),
-            FinderLocation::Search { root, .. } => Some(root.clone()),
-            _ => self.model.drives.first().map(|d| d.root_path.clone()),
+            FinderLocation::Directory(folder) => folder.clone(),
+            FinderLocation::Search { root, .. } => root.clone(),
+            _ => PathBuf::new(),
         }
     }
+
+    /// Does what a button of the strip over the files says.
+    fn press_the_strip(&mut self, deed: StripDeed, effects: &mut Vec<FinderEffect>) {
+        match deed {
+            StripDeed::EmptyTrash => {
+                if self.model.active_tab().visible_len() > 0 {
+                    effects.push(FinderEffect::EmptyTrash);
+                }
+            }
+            StripDeed::SearchAll => self.search_instead(effects, |_, root, _| *root = PathBuf::new()),
+            StripDeed::SearchHere => self.search_instead(effects, |home, root, _| {
+                if let Some(home) = home {
+                    *root = home.clone();
+                }
+            }),
+            StripDeed::SaveSearch => self.save_this_search(effects),
+            StripDeed::FilterSearch => {
+                let button = self.layout.strip.as_ref().and_then(|strip| strip.button(deed));
+                if let Some(rect) = button.map(|button| button.rect) {
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::SearchFilter,
+                        window_x: rect.x,
+                        window_y: rect.bottom() + 4.0,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Makes the search on show again, in another place or for other files.
+    fn search_instead(
+        &mut self,
+        effects: &mut Vec<FinderEffect>,
+        change: impl FnOnce(Option<&PathBuf>, &mut PathBuf, &mut SearchFilter),
+    ) {
+        let tab = self.model.active_tab_mut();
+        let FinderLocation::Search { mut root, query, mut filter } = tab.location.clone() else {
+            return;
+        };
+        if !root.as_os_str().is_empty() {
+            tab.search_home = Some(root.clone());
+        }
+        change(tab.search_home.as_ref(), &mut root, &mut filter);
+        let location = FinderLocation::Search { root, query, filter };
+        if location == tab.location {
+            return;
+        }
+        let tab_id = tab.id;
+        tab.show_instead(location.clone());
+        effects.push(FinderEffect::LoadLocation { tab_id, location });
+        self.content_scroll.jump_to(0.0);
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+    }
+
+    fn save_this_search(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let FinderLocation::Search { root, query, filter } = self.model.active_tab().location.clone() {
+            self.model.config.save_search(SavedSearch { root, query, filter });
+            self.model.refresh_sidebar();
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::TOOLBAR));
+            effects.push(FinderEffect::SaveConfig);
+        }
+    }
+}
+
+fn union_rect(a: RectF, b: RectF) -> RectF {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    RectF::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+/// Where the overlay scrollbar at the right of `viewport` is drawn, under the pointer or not.
+fn scrollbar_strip(viewport: RectF, scale: f32) -> RectF {
+    let width = 14.0 * scale;
+    RectF::new(viewport.right() - width, viewport.y, width, viewport.height)
 }
 
 fn rects_intersect(a: RectF, b: RectF) -> bool {
     a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
+/// Whether a whole disk, or a server's folder, is among `paths`: nothing deletes or moves one.
+fn has_disk(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| path.parent().is_none())
+}
+
+/// Whether some of `paths` is in the Recycle Bin.
+fn has_trash(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| is_in_the_trash(path))
+}
+
+/// Leaves out of `effects` what is not done to a file in the Recycle Bin, whoever asked for it:
+/// there it is looked at, put back or deleted.
+fn keep_out_of_the_trash(effects: &mut Vec<FinderEffect>) {
+    use FinderEffect as E;
+    effects.retain(|effect| {
+        !match effect {
+            E::OpenPath(path)
+            | E::OpenWithOther(path)
+            | E::Extract(path)
+            | E::ShowOriginal(path)
+            | E::RenamePath { from: path, .. }
+            | E::CreateFolder { parent: path }
+            | E::OpenInTerminal(path)
+            | E::AddToDock(path)
+            | E::RevealInExplorer(path) => is_in_the_trash(path),
+            E::CreateFolderWith { paths, .. }
+            | E::OpenWith { paths, .. }
+            | E::Print(paths)
+            | E::Compress(paths)
+            | E::MakeAliases(paths)
+            | E::TurnPictures { paths, .. }
+            | E::MakePdf(paths)
+            | E::ConvertPictures { paths, .. }
+            | E::DuplicateItems { sources: paths }
+            | E::GetInfo { paths, .. }
+            | E::CopyToClipboard(paths)
+            | E::CutToClipboard(paths)
+            | E::CopyItems { sources: paths, .. }
+            | E::MoveItems { sources: paths, .. }
+            | E::TrashItems(paths)
+            | E::StartExternalDrag { paths, .. } => has_trash(paths),
+            E::BatchRename { pairs } => pairs.iter().any(|(path, _)| is_in_the_trash(path)),
+            _ => false,
+        }
+    });
+}
+
+/// Whether the disk's name can be another.
+fn can_be_named(disk: &shell_ports::DriveVolume) -> bool {
+    matches!(disk.kind, DiskKind::Hard | DiskKind::External)
+        && disk.state == DiskState::Ready
+        && !disk.read_only
+}
+
+/// Whether what goes from `path` to `folder` leaves its disk.
+fn is_another_disk(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    path.components().next() != folder.components().next()
+}
+
 fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
     match hit {
         FinderHitTarget::None | FinderHitTarget::SidebarBackground => DirtyRegion::NONE,
         FinderHitTarget::TrafficLight(_) => DirtyRegion::TRAFFIC_LIGHTS,
-        FinderHitTarget::SidebarResizeHandle | FinderHitTarget::SidebarItem { .. } => {
+        FinderHitTarget::SidebarResizeHandle
+        | FinderHitTarget::SidebarItem { .. }
+        | FinderHitTarget::SidebarSection(_)
+        | FinderHitTarget::SidebarEject { .. } => {
             DirtyRegion::SIDEBAR
         }
+        FinderHitTarget::IconSizeTrack => DirtyRegion::STATUS,
         FinderHitTarget::ToolbarBack
         | FinderHitTarget::ToolbarForward
         | FinderHitTarget::ToolbarViewIcons
         | FinderHitTarget::ToolbarViewList
         | FinderHitTarget::ToolbarViewColumns
+        | FinderHitTarget::ToolbarViewGallery
         | FinderHitTarget::ToolbarActionShare
         | FinderHitTarget::ToolbarActionTag
         | FinderHitTarget::ToolbarActionMore
@@ -3622,6 +4525,7 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         | FinderHitTarget::ToolbarDragArea
         | FinderHitTarget::TabItem(_)
         | FinderHitTarget::TabClose(_)
+        | FinderHitTarget::StripButton(_)
         | FinderHitTarget::NewTabButton => DirtyRegion::TOOLBAR,
         FinderHitTarget::QuickLookClose
         | FinderHitTarget::QuickLookCopyPath
@@ -3712,6 +4616,7 @@ fn find_typeahead_match<'a>(
 
 #[cfg(test)]
 mod tests {
+    // Some are for Windows alone: only there is `C:\` a disk, with folders between the `\`.
     use super::*;
     use finder_core::{FinderConfig, SortColumn, SortOrder, TagStore};
     use shell_ports::FsEntryRaw;
@@ -3735,6 +4640,7 @@ mod tests {
                     size_bytes: 0,
                     modified_unix_secs: 1_700_000_000,
                     created_unix_secs: 1_700_000_000,
+                    accessed_unix_secs: 0,
                     extension: String::new(),
                 },
                 Vec::new(),
@@ -3750,6 +4656,7 @@ mod tests {
                     size_bytes: 1200,
                     modified_unix_secs: 1_700_000_100,
                     created_unix_secs: 1_700_000_100,
+                    accessed_unix_secs: 0,
                     extension: "md".to_string(),
                 },
                 Vec::new(),
@@ -3830,6 +4737,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn drag_and_drop_emits_move_effect_onto_folder() {
         let mut ctrl = sample_controller();
         let row1 = ctrl.layout.list_rows[1].pill_rect;
@@ -3869,8 +4777,8 @@ mod tests {
             display_name: "Network Drive (P:)".to_string(),
             total_bytes: 0,
             free_bytes: 0,
-            is_removable: false,
-            is_network: true,
+            kind: shell_ports::DiskKind::Server,
+            ..Default::default()
         });
 
         let mut effects = Vec::new();
@@ -3916,6 +4824,280 @@ mod tests {
         assert!(ctrl.model.active_tab().is_loading);
         assert!(ctrl.model.active_tab().load_error.is_none());
         assert!(retry_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+    }
+
+    /// `many` files, in a window that is wide enough for all of the toolbar.
+    fn controller_with(many: usize) -> FinderController {
+        let mut ctrl = sample_controller();
+        let entries = (0..many)
+            .map(|i| {
+                let name = format!("{i:04}.txt");
+                let raw = FsEntryRaw {
+                    path: PathBuf::from(r"C:\Users\Deon").join(&name),
+                    name,
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 10,
+                    modified_unix_secs: 1_700_000_000,
+                    created_unix_secs: 1_700_000_000,
+                    accessed_unix_secs: 0,
+                    extension: "txt".to_string(),
+                };
+                FileEntry::from_raw(raw, Vec::new())
+            })
+            .collect();
+        ctrl.model.active_tab_mut().set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+        ctrl.recompute_layout();
+        ctrl
+    }
+
+    fn press(ctrl: &mut FinderController, key: KeyCode, mods: Modifiers) -> Vec<FinderEffect> {
+        ctrl.handle_input(UiInput::KeyDown { key, mods })
+    }
+
+    #[test]
+    fn the_gallery_shows_the_chosen_file_and_is_told_once() {
+        let mut ctrl = controller_with(3);
+        press(&mut ctrl, KeyCode::Char('4'), Modifiers { ctrl: true, ..Default::default() });
+        assert_eq!(ctrl.model.config.view_mode, ViewMode::Gallery);
+        // With none chosen it is the first one, and what is in it is asked for a single time.
+        assert_eq!(ctrl.follow_gallery().map(|file| file.name).as_deref(), Some("0000.txt"));
+        assert!(ctrl.follow_gallery().is_none());
+        press(&mut ctrl, KeyCode::Right, Modifiers::default());
+        assert_eq!(ctrl.follow_gallery().map(|file| file.name).as_deref(), Some("0001.txt"));
+        press(&mut ctrl, KeyCode::Up, Modifiers::default());
+        assert_eq!(ctrl.follow_gallery().map(|file| file.name).as_deref(), Some("0000.txt"));
+
+        // A click on the large one, or beside the few in the row, leaves it chosen.
+        let gallery = ctrl.layout.gallery.expect("the gallery");
+        for (x, y) in [
+            (gallery.stage.center_x(), gallery.stage.center_y()),
+            (gallery.strip.x + 2.0, gallery.strip.center_y()),
+        ] {
+            ctrl.handle_input(UiInput::PointerDown { x, y, button: MouseButton::Left, mods: Modifiers::default() });
+            ctrl.handle_input(UiInput::PointerUp { x, y, button: MouseButton::Left, mods: Modifiers::default() });
+            assert_eq!(ctrl.model.active_tab().selection.primary_index(), Some(0));
+        }
+
+        press(&mut ctrl, KeyCode::Char('2'), Modifiers { ctrl: true, ..Default::default() });
+        assert!(ctrl.follow_gallery().is_none());
+        assert!(ctrl.model.gallery.is_none());
+    }
+
+    #[test]
+    fn the_gallery_row_keeps_the_chosen_file_in_the_middle() {
+        let mut ctrl = controller_with(400);
+        press(&mut ctrl, KeyCode::Char('4'), Modifiers { ctrl: true, ..Default::default() });
+        let gallery = ctrl.layout.gallery.expect("the gallery");
+        assert!(gallery.stage.bottom() <= gallery.name.y);
+        assert!(gallery.name.bottom() <= gallery.strip.y + 0.5);
+        assert!(gallery.strip.bottom() <= ctrl.layout.content_viewport.bottom() + 0.5);
+
+        ctrl.model.active_tab_mut().selection.select_only(200);
+        press(&mut ctrl, KeyCode::Right, Modifiers::default());
+        for _ in 0..600 {
+            ctrl.step_animations(1.0 / 60.0);
+        }
+        let cell = ctrl.layout.icon_cells.iter().find(|cell| cell.visible_idx == 201).expect("on screen");
+        assert!((cell.rect.center_x() - gallery.strip.center_x()).abs() <= 1.5);
+        assert!(ctrl.layout.icon_cells.len() < 60, "only what is seen is laid out");
+        let (x, y) = (cell.rect.center_x(), cell.rect.center_y());
+        assert_eq!(hit_test(&ctrl.layout, x, y), FinderHitTarget::IconCell(201));
+
+        // The wheel over the row moves it, and nothing else is drawn again.
+        ctrl.take_dirty();
+        ctrl.handle_input(UiInput::Wheel { x, y, delta_x: 0.0, delta_y: -1.0, mods: Modifiers::default() });
+        ctrl.step_animations(1.0 / 60.0);
+        assert_eq!(ctrl.take_dirty(), DirtyRegion::CONTENT);
+        assert!(ctrl.content_part().is_some_and(|part| part.y >= gallery.strip.y - 1.0));
+    }
+
+    #[test]
+    fn the_arrows_in_a_column_open_folders_and_keep_what_is_chosen_in_view() {
+        let mut ctrl = sample_controller();
+        let config = ctrl.model.config.clone();
+        let files: Vec<FileEntry> = {
+            let many = controller_with(300);
+            many.model.active_tab().entries.clone()
+        };
+        let mut entries = ctrl.model.active_tab().entries.clone();
+        entries.extend(files);
+        ctrl.model.active_tab_mut().set_entries(
+            entries,
+            config.sort_column,
+            config.sort_order,
+            config.folders_first,
+            None,
+        );
+        press(&mut ctrl, KeyCode::Char('3'), Modifiers { ctrl: true, ..Default::default() });
+        let effects = press(&mut ctrl, KeyCode::Down, Modifiers::default());
+        assert!(
+            effects.iter().any(|effect| matches!(effect, FinderEffect::LoadMillerColumn { col_idx: 1, .. })),
+            "the folder that is chosen opens beside: {effects:?}"
+        );
+        for _ in 0..120 {
+            press(&mut ctrl, KeyCode::Down, Modifiers::default());
+        }
+        for _ in 0..600 {
+            ctrl.step_animations(1.0 / 60.0);
+        }
+        let chosen = ctrl.model.active_tab().miller_columns[0].selected_index.expect("one is chosen");
+        assert!(chosen > 100);
+        ctrl.recompute_layout();
+        let view = ctrl.layout.content_viewport;
+        let row = ctrl.layout.miller_columns[0].rows.iter().find(|row| row.visible_idx == chosen);
+        assert!(row.is_some_and(|row| row.rect.y >= view.y - 1.0 && row.rect.bottom() <= view.bottom() + 1.0));
+    }
+
+    fn click(ctrl: &mut FinderController, (x, y): (f32, f32)) -> Vec<FinderEffect> {
+        let (button, mods) = (MouseButton::Left, Modifiers::default());
+        let mut effects = ctrl.handle_input(UiInput::PointerDown { x, y, button, mods });
+        effects.extend(ctrl.handle_input(UiInput::PointerUp { x, y, button, mods }));
+        effects
+    }
+
+    /// Lets `secs` go by, as the window does.
+    fn wait_for(ctrl: &mut FinderController, secs: f32) -> Vec<FinderEffect> {
+        let mut effects = Vec::new();
+        for _ in 0..(secs * 60.0) as usize {
+            effects.extend(ctrl.after_a_while(1.0 / 60.0));
+            ctrl.step_animations(1.0 / 60.0);
+        }
+        effects
+    }
+
+    #[test]
+    fn a_second_click_on_the_name_writes_in_it() {
+        let mut ctrl = sample_controller();
+        ctrl.handle_input(UiInput::FocusChanged(true));
+        ctrl.in_front_since = None;
+        let row = ctrl.layout.list_rows[1].rect;
+        let name = (ctrl.layout.list_columns[0].rect.x + ctrl.layout.row_height * 1.1 + 6.0, row.center_y());
+        click(&mut ctrl, name);
+        wait_for(&mut ctrl, 1.0);
+        assert!(ctrl.model.rename.is_none(), "the first one only chooses the file");
+        // Beside the name it is chosen again, and no more.
+        click(&mut ctrl, (row.right() - 20.0, row.center_y()));
+        wait_for(&mut ctrl, 1.0);
+        assert!(ctrl.model.rename.is_none());
+        // Two in a row open it.
+        click(&mut ctrl, name);
+        ctrl.handle_input(UiInput::DoubleClick { x: name.0, y: name.1, mods: Modifiers::default() });
+        wait_for(&mut ctrl, 1.0);
+        assert!(ctrl.model.rename.is_none());
+
+        click(&mut ctrl, name);
+        assert!(ctrl.is_animating(), "the time that goes by is counted");
+        wait_for(&mut ctrl, 0.2);
+        assert!(ctrl.model.rename.is_none());
+        wait_for(&mut ctrl, 0.6);
+        assert!(ctrl.model.rename.is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_folder_opens_under_what_is_held_over_it() {
+        let mut ctrl = sample_controller();
+        let (folder, file) = (ctrl.layout.list_rows[0].rect, ctrl.layout.list_rows[1].rect);
+        let (x, mods) = (file.x + 60.0, Modifiers::default());
+        ctrl.handle_input(UiInput::PointerDown { x, y: file.center_y(), button: MouseButton::Left, mods });
+        ctrl.handle_input(UiInput::PointerMove { x: x + 9.0, y: file.center_y(), mods });
+        assert!(wait_for(&mut ctrl, 1.0).is_empty(), "a file is not opened by one held over it");
+        ctrl.handle_input(UiInput::PointerMove { x, y: folder.center_y(), mods });
+        assert!(wait_for(&mut ctrl, 0.3).is_empty());
+        let effects = wait_for(&mut ctrl, 0.5);
+        let documents = PathBuf::from(r"C:\Users\Deon\Documents");
+        assert!(effects.iter().any(|effect| matches!(effect, FinderEffect::LoadLocation { .. })), "{effects:?}");
+        assert_eq!(ctrl.model.active_tab().location.as_dir_path(), Some(documents.as_path()));
+        assert!(ctrl.model.drag.is_some(), "it is still held");
+
+        // Let go of beside the files, it goes into the folder that opened.
+        let view = ctrl.layout.content_viewport;
+        let (x, y) = (view.center_x(), view.bottom() - 60.0);
+        ctrl.handle_input(UiInput::PointerMove { x, y, mods });
+        let effects = ctrl.handle_input(UiInput::PointerUp { x, y, button: MouseButton::Left, mods });
+        assert!(
+            effects.iter().any(|effect| matches!(effect, FinderEffect::MoveItems { dst_dir, .. } if *dst_dir == documents)),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn files_of_another_window_go_to_the_folder_under_them() {
+        let mut ctrl = sample_controller();
+        let here = PathBuf::from(r"C:\Users\Deon");
+        let folder = ctrl.layout.list_rows[0].rect;
+        ctrl.files_over(Some((folder.x + 60.0, folder.center_y())));
+        assert_eq!(ctrl.folder_for_a_drop(), Some(here.join("Documents")));
+        let view = ctrl.layout.content_viewport;
+        ctrl.files_over(Some((view.center_x(), view.bottom() - 60.0)));
+        assert_eq!(ctrl.folder_for_a_drop(), Some(here.clone()));
+        ctrl.files_over(None);
+        assert!(ctrl.model.drag.is_none());
+        assert_eq!(ctrl.folder_for_a_drop(), Some(here));
+        assert!(!ctrl.is_animating());
+    }
+
+    #[test]
+    fn a_list_goes_on_while_files_are_held_at_its_edge() {
+        let mut ctrl = controller_with(500);
+        let view = ctrl.layout.content_viewport;
+        ctrl.files_over(Some((view.center_x(), view.bottom() - 4.0)));
+        assert!(ctrl.is_animating());
+        wait_for(&mut ctrl, 0.5);
+        assert!(ctrl.content_scroll.offset() > 100.0);
+        ctrl.files_over(Some((view.center_x(), view.y + 2.0)));
+        wait_for(&mut ctrl, 2.0);
+        assert_eq!(ctrl.content_scroll.offset(), 0.0);
+        ctrl.files_over(None);
+        wait_for(&mut ctrl, 3.0);
+        assert!(!ctrl.is_animating(), "it rests again");
+    }
+
+    #[test]
+    fn a_section_of_the_sidebar_folds_and_is_remembered() {
+        let mut ctrl = sample_controller();
+        ctrl.model.refresh_sidebar();
+        ctrl.recompute_layout();
+        let at = ctrl.model.sidebar_sections.iter().position(|section| section.key == "tags").expect("tags");
+        let tall = ctrl.layout.sidebar_content_height;
+        assert!(!ctrl.layout.sidebar_sections[at].items.is_empty());
+        let title = ctrl.layout.sidebar_sections[at].title_row;
+        let effects = click(&mut ctrl, (title.center_x(), title.center_y()));
+        assert!(effects.contains(&FinderEffect::SaveConfig));
+        assert_eq!(ctrl.model.config.folded_sections, ["tags"]);
+        wait_for(&mut ctrl, 0.05);
+        assert!(ctrl.layout.sidebar_sections[at].seen.is_some(), "on its way");
+        wait_for(&mut ctrl, 1.0);
+        assert!(ctrl.layout.sidebar_sections[at].items.is_empty());
+        assert!(ctrl.layout.sidebar_content_height < tall);
+        assert!(ctrl.model.folding.is_none());
+
+        let title = ctrl.layout.sidebar_sections[at].title_row;
+        click(&mut ctrl, (title.center_x(), title.center_y()));
+        wait_for(&mut ctrl, 1.0);
+        assert!(ctrl.model.config.folded_sections.is_empty());
+        assert_eq!(ctrl.layout.sidebar_content_height, tall);
+    }
+
+    #[test]
+    fn the_track_of_the_status_bar_sizes_the_icons() {
+        let mut ctrl = controller_with(200);
+        assert!(ctrl.layout.icon_size_track.is_none(), "only the icons have it");
+        press(&mut ctrl, KeyCode::Char('1'), Modifiers { ctrl: true, ..Default::default() });
+        let track = ctrl.layout.icon_size_track.expect("the track");
+        let size = ctrl.layout.icon_size;
+        let (y, button, mods) = (track.center_y(), MouseButton::Left, Modifiers::default());
+        ctrl.handle_input(UiInput::PointerDown { x: track.right(), y, button, mods });
+        assert_eq!(ctrl.model.config.user_zoom_scale, 2.0);
+        assert!(ctrl.layout.icon_size > size);
+        ctrl.handle_input(UiInput::PointerMove { x: track.x - 40.0, y, mods });
+        assert_eq!(ctrl.model.config.user_zoom_scale, 0.75);
+        let effects = ctrl.handle_input(UiInput::PointerUp { x: track.x - 40.0, y, button, mods });
+        assert_eq!(effects, [FinderEffect::SaveConfig]);
     }
 
     #[test]
@@ -4124,6 +5306,7 @@ mod tests {
     fn sidebar_pill_glides_and_settles_to_zero_idle() {
         let mut ctrl = sample_controller();
         ctrl.model.sidebar_sections = vec![finder_core::SidebarSection {
+            key: "favorites",
             title: "Favorites".to_string(),
             items: vec![
                 finder_core::SidebarItem {
@@ -4177,6 +5360,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn path_bar_clicks_drag_drop_and_toggle_work() {
         let mut ctrl = sample_controller();
         assert!(ctrl.layout.path_bar_rect.is_some());
@@ -4576,6 +5760,7 @@ mod tests {
                         size_bytes: 1024,
                         modified_unix_secs: 1_700_000_000 + i as i64,
                         created_unix_secs: 1_700_000_000,
+                        accessed_unix_secs: 0,
                         extension: "txt".to_string(),
                     },
                     Vec::new(),
@@ -4620,6 +5805,7 @@ mod tests {
                 size_bytes: 1024,
                 modified_unix_secs: 1_700_000_999,
                 created_unix_secs: 1_700_000_999,
+                accessed_unix_secs: 0,
                 extension: "txt".to_string(),
             },
             Vec::new(),
@@ -4964,6 +6150,7 @@ mod tests {
     fn tab_order_cycles_toolbar_and_sidebar_with_keyboard_activation_and_escape() {
         let mut ctrl = sample_controller();
         ctrl.model.sidebar_sections = vec![finder_core::SidebarSection {
+            key: "favorites",
             title: "Favorites".to_string(),
             items: vec![
                 finder_core::SidebarItem {
@@ -5105,6 +6292,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn typeahead_selects_prefix_cycles_single_char_folds_accents_and_resets_after_timeout() {
         use std::time::Duration;
 
@@ -5126,6 +6314,7 @@ mod tests {
                     size_bytes: 100,
                     modified_unix_secs: 1_700_000_000,
                     created_unix_secs: created,
+                    accessed_unix_secs: 0,
                     extension: "txt".to_string(),
                 },
                 Vec::new(),
@@ -5212,6 +6401,7 @@ mod tests {
                         size_bytes: 10,
                         modified_unix_secs: 100,
                         created_unix_secs: 100,
+                        accessed_unix_secs: 0,
                         extension: "png".to_string(),
                     },
                     Vec::new(),

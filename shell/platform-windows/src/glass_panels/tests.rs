@@ -1145,6 +1145,24 @@ use super::tray::*;
         }
     }
 
+    #[test]
+    fn the_third_answer_has_the_focus_and_each_is_reached_with_the_arrows() {
+        let ask = || ConfirmPanel::choice("Replace?", "It is there.", ["Replace", "Stop", "Keep Both"]);
+        let given = |keys: &[u16]| {
+            let mut panel = ask();
+            for key in keys {
+                let _ = panel.on_key(*key);
+            }
+            (panel.confirmed, panel.other)
+        };
+        assert_eq!(given(&[VK_RETURN.0]), (false, true));
+        assert_eq!(given(&[VK_RIGHT.0, VK_RETURN.0]), (false, false));
+        assert_eq!(given(&[VK_RIGHT.0, VK_RIGHT.0, VK_RETURN.0]), (true, false));
+        assert_eq!(given(&[VK_LEFT.0, VK_RETURN.0]), (true, false));
+        assert_eq!(given(&[VK_TAB.0, VK_TAB.0, VK_TAB.0, VK_SPACE.0]), (false, true));
+        assert_eq!(given(&[VK_ESCAPE.0]), (false, false));
+    }
+
     /// The glass error of a picture that cannot be an app's icon (`custom_icons`).
     fn custom_icon_error(lang: Language) -> ConfirmPanel {
         let s = shell_core::ui_strings(lang);
@@ -1155,6 +1173,9 @@ use super::tray::*;
             body: s.custom_icon_error_unreadable.into(),
             confirm_label: s.ok_btn.into(),
             cancel_label: String::new(),
+            other_label: String::new(),
+            other: false,
+            other_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
             destructive: false,
             confirmed: false,
             focus_idx: 0,
@@ -1711,6 +1732,9 @@ use super::tray::*;
             body: "Are you sure?".into(),
             confirm_label: "Restart".into(),
             cancel_label: "Cancel".into(),
+            other_label: String::new(),
+            other: false,
+            other_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
             destructive: true,
             confirmed: false,
             focus_idx: 0,
@@ -1780,6 +1804,55 @@ use super::tray::*;
                 assert!(fits(&panel.title, FontRole::Title, 320.0), "{lang:?} at {scale}");
                 assert!(fits(&panel.confirm_label, FontRole::Semibold, 116.0));
                 assert!(fits(&panel.cancel_label, FontRole::Regular, 98.0));
+            }
+        }
+    }
+
+    /// What the Finder asks before it deletes for good is read to the end: that it cannot be undone.
+    #[test]
+    fn what_the_finder_asks_is_explained_in_full() {
+        use shell_core::i18n::{fill, finder_strings, with_language};
+        let name = "W".repeat(finder_core::format::SHORT_NAME / 2) + &"e".repeat(finder_core::format::SHORT_NAME / 2);
+        for lang in Language::ALL {
+            let t = with_language(lang, finder_strings);
+            let bodies = [t.empty_trash_body.into(), fill(t.delete_one_body, &[&name]), fill(t.delete_many_body, &[&12_345])];
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let mut fonts = PanelFonts::new(scale);
+                let canvas = PanelCanvas {
+                    buf: &mut [],
+                    w: 0,
+                    h: 0,
+                    ox: 0.0,
+                    oy: 0.0,
+                    scale,
+                    dark: true,
+                    fonts: &mut fonts,
+                    accent: (10, 132, 255),
+                    ink: 1.0,
+                    clip: None,
+                    hot: Vec::new(),
+                };
+                for body in &bodies {
+                    let lines = ConfirmPanel::body_lines(&canvas, body, 320.0 * scale);
+                    assert_eq!(lines.join(" "), *body, "{lang:?} at {scale}");
+                }
+                let fits = |text: &str, role, width: f32| canvas.measure_text_w(text, role) <= width * scale;
+                for body in [fill(t.clash_one, &[&name, &name]), fill(t.clash_many, &[&12_345, &name])] {
+                    let lines = ConfirmPanel::body_lines(&canvas, &body, 372.0 * scale);
+                    assert_eq!(lines.join(" "), body, "{lang:?} at {scale}");
+                }
+                for title in [t.clash_title, t.clash_title_many] {
+                    assert!(fits(title, FontRole::Title, 372.0), "{title} at {scale}");
+                }
+                assert!(fits(t.replace_word, FontRole::Semibold, 108.0), "{} at {scale}", t.replace_word);
+                assert!(fits(t.stop_word, FontRole::Regular, 90.0), "{} at {scale}", t.stop_word);
+                assert!(fits(t.keep_both, FontRole::Regular, 124.0), "{} at {scale}", t.keep_both);
+                for title in [t.empty_trash_question, t.delete_question] {
+                    assert!(fits(title, FontRole::Title, 320.0), "{title} at {scale}");
+                }
+                for confirm in [t.empty, t.delete_word] {
+                    assert!(fits(confirm, FontRole::Semibold, 116.0), "{confirm} at {scale}");
+                }
             }
         }
     }

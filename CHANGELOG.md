@@ -11,7 +11,29 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 ### Added
 
+- **Quick Actions in the Finder**: turn pictures a quarter (a photo loses nothing), put them in a PDF and make a JPEG or a PNG of them. The *File* menu also adds a folder to the Dock, and *Edit* shows what was copied. A picture that changed no longer keeps its old thumbnail.
+- **Copying and moving in the Finder shows how far it is**: a small window with what goes where, how much is done, how long is left and a button to stop. It goes on when the Finder is closed, and several run side by side. A name that is taken is asked about: *Keep Both*, *Stop* or *Replace*. A copy can now be undone.
+- **Get Info is Mako's own window**, in the Finder and on the desktop: what a file, a folder or a disk is, how much room it takes to the byte, where it is and when it changed, its tags, whether it is locked or hidden, what opens it and a preview. Several items open a window each, or one summary with `Ctrl`+`Alt`+`I`.
 - **Mako has a typeface of its own, Mako iPanema.** Every program of Mako draws its text with it, whatever fonts the PC has. Its digits are as wide as each other in the interface, so clocks, timers and columns stand still. Letters it does not have, as those of Japanese or Arabic, are still drawn with Windows' fonts.
+- **Finder: type a name to go to it, and an order for each folder.**
+  - Typing with no field open selects the first file that starts with what is typed, whatever its case and accents; the same letter again goes to the next one.
+  - *Sort By* in the menus of a folder has *Name*, *Date Added*, *Date Modified*, *Size* and *Kind*. Each folder keeps its own; Downloads starts with the newest first, and Recents with the last changed.
+  - In icons, up and down go to the file above and below. In a list, the stripes reach the foot of the window.
+  - Thumbnails come sooner, those on the screen first, and scrolling draws much less. What is behind the window is blurred under the sidebar only, the one part it shows through.
+- **Finder: the Recycle Bin is a place of its own**, at the end of the sidebar, and the Dock's Recycle Bin opens it when folders open in Mako's Finder.
+  - Files are there by the names they had, with *Put Back* (Ctrl+Backspace), *Quick Look* and *Delete*, and *Empty* over the list or with Ctrl+Shift+Backspace. Dragged out to a folder, a file goes there with its own name.
+  - Files dropped on it, from another program too, are thrown away. An external disk dropped on it is ejected.
+  - *Undo* takes back what was thrown away, in the Finder and on the desktop.
+- **Finder: disks.** Each kind has an icon in 3D of its own, drawn for Mako: internal, external, disc and server.
+  - *This PC* and the sidebar show how much is free, and what is plugged in or taken out appears and goes at once. External disks, discs, disk images and servers have an eject button, also Ctrl+E.
+  - A disk is renamed in place. A locked one asks for its password, and an external one can be erased, both in Windows' own windows.
+- **Finder: a gallery**, the fourth view (Ctrl+4): the file that is chosen, large, over the row of all of them.
+- **Finder: its menus are in the menu bar**, *File*, *Edit*, *View* and *Go*, the same commands as with the right button and the keys. Among the new ones: groups, New Folder with Selection, Make Alias, Compress and Extract, Open With, Move Here, the size of the text, the space between the icons, their names below or beside them, the columns of the list, the size of folders, recent folders and Connect to Server.
+- **Finder: dragging does more.** A folder opens when files are held over it, a list scrolls when they are held at its edge, and files from other programs go into the folder under them.
+- **Finder: search reaches everything.** *Enter* looks in the folder on show and all that is in it, and a button takes the same search to the whole PC, all its disks.
+  - *Filter* keeps it to a kind of file, to what changed lately or to what is large, and *Save* puts the search in the sidebar as it is.
+  - Files show as they are found, the nearest first. Accents do not matter, and neither does the order of the words. It used to stop six folders down, and to look only in the first disk.
+- **Finder: smaller things.** A second click on a name writes it, the sections of the sidebar fold, and the size of the icons is on the status bar.
 - **Finder: a new sidebar.** Larger rows and a new set of icons, drawn for Mako, white in dark mode and black in light mode. The folder on screen is in the accent colour, on a pale pill. The sizes were measured on macOS.
   - Recents stands alone at the top, and a folder kept in Favorites has the icon of a folder.
 - **A clipboard history on `Win+V`:** in place of Windows' own, which macOS only has inside Spotlight. It opens by the text cursor, and pastes what is chosen in the app in front. *Edit → Clipboard* and Spotlight open it too.
@@ -216,6 +238,7 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 - **Light letters on dark are as strong as on macOS.** They were about 20% thinner. The curve was measured on a Mac; dark letters on light were equal already and stay as they were. It is in the menu bar, the menus and every window.
 - **The Finder is quicker, and looks the same.** In a folder with 5000 files each step of a list draws in about a quarter of the time, the arrow keys too, and search in a third. The first window comes sooner, and what fades or is under the pointer draws only itself.
+- **The Finder asks before it deletes for good:** with Shift+Delete, in the Recycle Bin, and on a pen drive or a server, which have none. It used to delete at once.
 - **The menu bar has the menus of the app in front, the real ones:** every app used to get the same *File*, *Edit*, *View* and *Go*, most of which did nothing in it. Now they are read from the app as they open, with what is ticked, what is dimmed and the submenus, and a click runs the app's own command. Nothing goes into the app, and its own menus stay where they are.
   - *Mako's apps* (Finder, Settings, Calendar, Notes, Activity Monitor, Mako Space) say theirs, and so can any other: a menu left in the window's property `Mako.AppMenu` is read as well.
   - *Apps with a classic menu*, such as Notepad++ and WinRAR: all of it, in the app's language.
@@ -243,6 +266,9 @@ The first version of Mako, `0.1.0`, is named **MakoOS Carina**.
 
 - **The clipboard history names the app a page is in:** a picture or a text copied from a page in Sonari, or in any app that shows its pages with WebView2, WhatsApp among them, was said to be from *Microsoft Edge WebView2*. It now has the name and the icon of the app.
 - **Long rows of a menu are whole at 125% and more:** they were cut short with an ellipsis.
+- **Lists scroll evenly while the PC is busy:** the thread of a window that moves something now has the priority the Dock has, only while it moves. The Finder, Settings, Calendar, Notes and the Activity Monitor all have it.
+- **Delete with a disk selected in *This PC* does nothing.** It used to ask Windows to delete all that is on it.
+- **The Finder's scrollbar goes away whole:** a trace of it stayed over the list.
 - **Notes, and Mako's other apps, open from the launcher's search:** Windows was asked for `mako-notes.exe` by its name alone and answered that there was no such thing. It is now given the place where it is, beside Mako, and an app that is not there is not listed.
 - **The Dock comes back by itself after the graphics driver is updated or reset:** what it draws with goes with the driver, and nothing made it again. The main Dock still slid out and took clicks, but was not seen until Mako was started again, and `Alt+Tab` lost its glass. Mako now starts anew once the card has been back for some three seconds, and asks for administrator rights again if it had them. If the card is lost four times in a row, each within ten minutes, Mako closes and Windows' taskbar comes back.
 - **A hidden Dock stays hidden while something else of Mako's opens:** any of its popups counted as a menu of the Dock, so the emoji picker, Spotlight and the menu bar's menus called it out, over a full-screen app too. Now only its own menus, its Stacks and the launcher do.

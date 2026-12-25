@@ -50,6 +50,7 @@ fn item(name: &str, dir: bool, tags: &[TagColor]) -> DesktopItem {
                 size_bytes: 10_000,
                 modified_unix_secs: 1_797_000_000,
                 created_unix_secs: 1_797_000_000,
+                accessed_unix_secs: 0,
                 extension,
             },
             label,
@@ -268,8 +269,8 @@ fn desktop_snapshot() {
                     display_name: "PENDRIVE".into(),
                     total_bytes: 64_000_000_000,
                     free_bytes: 20_000_000_000,
-                    is_removable: true,
-                    is_network: false,
+                    kind: DiskKind::External,
+                    ..DriveVolume::default()
                 }),
                 DiskKind::External,
             )]);

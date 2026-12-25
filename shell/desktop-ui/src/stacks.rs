@@ -63,7 +63,7 @@ impl Group {
             FileKind::Pdf => Self::Pdf,
             FileKind::Document | FileKind::Text => Self::Documents,
             FileKind::Code => Self::SourceCode,
-            FileKind::Archive | FileKind::Folder | FileKind::Drive | FileKind::Unknown => {
+            FileKind::Archive | FileKind::Folder | FileKind::Drive(_) | FileKind::Unknown => {
                 Self::Other
             }
         }

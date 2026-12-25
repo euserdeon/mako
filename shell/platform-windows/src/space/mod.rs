@@ -1280,6 +1280,7 @@ impl AppWindowHandler for SpaceApp {
                 self.wallpaper_dirty = true;
                 self.wallpaper_probe.follow(window.window_rect(), window.wake_handle());
             }
+            AppWindowEvent::DisksChanged | AppWindowEvent::FilesOver(_) => {}
             AppWindowEvent::WallpaperChanged => {
                 self.wallpaper_dirty = true;
                 self.wallpaper_probe.load(window.window_rect(), window.wake_handle());

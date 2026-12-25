@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use finder_core::{
+use finder_core::{SearchFilter, SearchKind,
     BatchRenameMode, BatchRenameState, FileEntry, FinderConfig, FinderLocation, FinderModel,
     FinderThemeMode, GoToFolderState, LocalDateTime, QuickLookContent, QuickLookState, SortColumn,
     SortOrder, TagColor, TagStore, ViewMode,
@@ -13,7 +13,7 @@ use finder_render::{FinderRenderContext, FinderRenderer};
 use finder_ui::{DirtyRegion, FinderController, Modifiers, UiInput};
 use shell_core::{AccentColor, Appearance, Language};
 use shell_core::i18n::{finder_strings, with_language};
-use shell_ports::{DriveVolume, FontSourcePort, FsEntryRaw, KnownFolderKind};
+use shell_ports::{DiskKind, DiskState, DriveVolume, FontSourcePort, FsEntryRaw, KnownFolderKind};
 
 use crate::finder_fonts::Win32FontSource;
 
@@ -47,6 +47,7 @@ fn finder_snapshot() {
             ("list", ViewMode::List, false),
             ("icons", ViewMode::Icons, false),
             ("columns", ViewMode::Columns, false),
+            ("gallery", ViewMode::Gallery, false),
             ("empty", ViewMode::List, true),
         ] {
             with_language(lang, || {
@@ -186,8 +187,7 @@ fn finder_sidebar_snapshot() {
                     label: "Windows".to_string(),
                     total_bytes: 512 << 30,
                     free_bytes: 104 << 30,
-                    is_removable: false,
-                    is_network: false,
+                    ..DriveVolume::default()
                 };
                 m.config.pinned_favorites = vec![PathBuf::from(r"C:\Projects")];
                 with_language(Language::PtBr, || m.rebuild_sidebar(&folders, vec![drive]));
@@ -231,6 +231,106 @@ fn finder_sidebar_snapshot() {
             let name = format!("finder-sidebar-{theme_name}-{}.png", (scale * 100.0) as u32);
             let png = crate::test_png::encode_png((column_w * columns.len()) as u32, h as u32, &rgb);
             std::fs::write(dir.join(name), png).unwrap();
+        }
+    }
+}
+
+/// The disks in every view, and what is only there for a moment: a folded section of the sidebar,
+/// files of another window held over the folder.
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn finder_disks_snapshot() {
+    let Some(dir) = std::env::var_os("MAKO_FINDER_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let fonts = Win32FontSource.load_ui_fonts();
+    let mut renderer = FinderRenderer::new(&fonts);
+    let now_local = LocalDateTime { year: 2026, month: 12, day: 4, hour: 18, minute: 0, second: 0 };
+    let disk = |letter: char, name: &str, kind, gb: u64, free: u64, format: &str, state| DriveVolume {
+        root_path: PathBuf::from(format!(r"{letter}:\")),
+        display_name: format!("{name} ({letter}:)"),
+        label: name.to_string(),
+        total_bytes: gb << 30,
+        free_bytes: free << 30,
+        kind,
+        format: format.to_string(),
+        read_only: kind == DiskKind::Optical,
+        state,
+    };
+    let disks = || {
+        vec![
+            disk('C', "Windows", DiskKind::Hard, 512, 104, "NTFS", DiskState::default()),
+            disk('D', "Jogos", DiskKind::Hard, 1024, 37, "NTFS", DiskState::default()),
+            disk('E', "Pendrive", DiskKind::External, 64, 61, "exFAT", DiskState::default()),
+            disk('F', "Filme", DiskKind::Optical, 5, 0, "UDF", DiskState::default()),
+            disk('Z', "Servidor", DiskKind::Server, 4096, 2100, "NTFS", DiskState::default()),
+        ]
+    };
+    let scale = 1.5f32;
+    let (w, h) = ((1240.0 * scale) as usize, (720.0 * scale) as usize);
+    for (theme_name, theme) in [("dark", FinderThemeMode::Dark), ("light", FinderThemeMode::Light)] {
+        for (name, mode) in [
+            ("icons", ViewMode::Icons),
+            ("list", ViewMode::List),
+            ("columns", ViewMode::Columns),
+            ("gallery", ViewMode::Gallery),
+            ("folded", ViewMode::Icons),
+            ("held", ViewMode::List),
+            ("trash", ViewMode::List),
+            ("trash-icons", ViewMode::Icons),
+            ("trash-empty", ViewMode::List),
+            ("search", ViewMode::List),
+            ("search-filter", ViewMode::Icons),
+        ] {
+            with_language(Language::PtBr, || {
+            let mut m = model(mode, files(), theme);
+            m.config.show_path_bar = true;
+            m.config.show_preview_pane = matches!(name, "list" | "trash");
+            if name.starts_with("trash") {
+                let entries = if name == "trash-empty" { Vec::new() } else { files() };
+                m.active_tab_mut().location = FinderLocation::Trash;
+                m.active_tab_mut().set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+                m.active_tab_mut().selection.select_only(1);
+            } else if name.starts_with("search") {
+                let here = PathBuf::from(r"C:\Users\Someone\Documents");
+                let mut filter = SearchFilter::default();
+                let mut root = here.clone();
+                if name == "search-filter" {
+                    filter = SearchFilter { kind: Some(SearchKind::Images), days: Some(7), over_mb: None };
+                    root = PathBuf::new();
+                }
+                m.active_tab_mut().search_home = Some(here);
+                m.active_tab_mut().search_query.set_text("a");
+                m.active_tab_mut().location = FinderLocation::Search { root, query: "a".to_string(), filter };
+                m.active_tab_mut().set_entries(files(), SortColumn::Name, SortOrder::Asc, true, None);
+            } else if name != "held" {
+                m.active_tab_mut().location = FinderLocation::ThisPc;
+                let entries = with_language(Language::PtBr, || disks().iter().map(FileEntry::from_drive).collect());
+                m.active_tab_mut().set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+                m.active_tab_mut().selection.select_only(2);
+            }
+            m.config.folded_sections = if name == "folded" { vec!["favorites".to_string()] } else { Vec::new() };
+            with_language(Language::PtBr, || {
+                let folders = [(KnownFolderKind::Home, "Someone".to_string(), PathBuf::from(r"C:\Users\Someone"))];
+                m.rebuild_sidebar(&folders, disks());
+                m.set_view_mode(mode);
+            });
+            let mut ctrl = FinderController::new(m, w as f32, h as f32, scale);
+            if name == "held" {
+                let view = ctrl.layout.content_viewport;
+                ctrl.files_over(Some((view.center_x(), view.bottom() - 60.0)));
+            } else {
+                let row = ctrl.layout.sidebar_sections[1].title_row;
+                let (x, y) = (row.center_x(), row.center_y());
+                ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
+            }
+            for _ in 0..120 {
+                ctrl.step_animations(1.0 / 60.0);
+            }
+            let path = dir.join(format!("finder-disks-{name}-{theme_name}.png"));
+            write_snap(&mut renderer, &ctrl, &HashMap::new(), now_local, w, h, &path);
+            });
         }
     }
 }
@@ -320,6 +420,7 @@ fn files() -> Vec<FileEntry> {
                 size_bytes: 48_200,
                 modified_unix_secs: modified,
                 created_unix_secs: modified,
+                accessed_unix_secs: 0,
                 extension: extension.to_string(),
             },
             Vec::new(),

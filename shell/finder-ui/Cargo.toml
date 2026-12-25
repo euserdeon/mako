@@ -12,6 +12,4 @@ mako-ui.workspace = true
 shell-core.workspace = true
 shell-ui.workspace = true
 tidal-glass.workspace = true
-
-[dev-dependencies]
 shell-ports.workspace = true

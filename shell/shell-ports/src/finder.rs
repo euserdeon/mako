@@ -21,6 +21,8 @@ pub struct FsEntryRaw {
     pub modified_unix_secs: i64,
     /// Creation timestamp in Unix seconds (UTC).
     pub created_unix_secs: i64,
+    /// When it was last opened, in Unix seconds (UTC); 0 when nobody knows.
+    pub accessed_unix_secs: i64,
     /// Lowercase extension without leading dot (e.g. `"png"`, `"rs"`).
     pub extension: String,
 }
@@ -41,8 +43,39 @@ pub enum KnownFolderKind {
     ThisPc,
 }
 
+/// What kind of disk a volume is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DiskKind {
+    /// Inside the computer.
+    #[default]
+    Hard,
+    /// On a cable or in a slot, or inside a file.
+    External,
+    Optical,
+    /// A folder of another computer.
+    Server,
+}
+
+impl DiskKind {
+    /// Whether it can be ejected.
+    pub const fn ejects(self) -> bool {
+        !matches!(self, Self::Hard)
+    }
+}
+
+/// Whether what is on a disk can be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiskState {
+    #[default]
+    Ready,
+    /// It asks for a password first.
+    Locked,
+    /// It is not formatted, or in a way Windows does not know.
+    Unreadable,
+}
+
 /// Mounted storage volume / logical drive displayed under Locations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriveVolume {
     pub root_path: PathBuf,
     pub label: String,
@@ -50,8 +83,11 @@ pub struct DriveVolume {
     pub display_name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
-    pub is_removable: bool,
-    pub is_network: bool,
+    pub kind: DiskKind,
+    /// How it is formatted, as `NTFS`; empty when that is not known.
+    pub format: String,
+    pub read_only: bool,
+    pub state: DiskState,
 }
 
 /// File list read from or written to the OS clipboard (`CF_HDROP` on Windows).

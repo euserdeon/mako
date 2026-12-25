@@ -433,7 +433,7 @@ fn exif_orientation_to_wic_transform(orientation: u16) -> WICBitmapTransformOpti
 
 /// Reads the EXIF Orientation tag (`1..=8`) from a decoded WIC frame, returning `1` (normal) if
 /// absent or unsupported by the codec.
-fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+pub(crate) fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     // SAFETY: Read-only metadata query on a valid WIC frame; codecs without metadata simply return Err.
     let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
         return 1;
@@ -468,7 +468,7 @@ fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
 }
 
 /// Wraps `source` in an `IWICBitmapFlipRotator` when `orientation` requires rotation or mirroring.
-fn apply_exif_orientation(
+pub(crate) fn apply_exif_orientation(
     factory: &IWICImagingFactory,
     source: IWICBitmapSource,
     orientation: u16,

@@ -7,7 +7,7 @@ use mako_ui::RectF;
 use serde::{Deserialize, Serialize};
 use shell_core::{DesktopPreferences, DesktopSort};
 
-use crate::items::{DesktopItem, DiskKind, ItemKey, sort_places};
+use crate::items::{DesktopItem, DiskKind, ItemKey, is_disk_shown, sort_places};
 use crate::stacks::{Pile, Today, gather};
 
 /// A display the desktop is on.
@@ -576,7 +576,7 @@ pub fn shown_disks<'a>(
 ) -> Vec<DesktopItem> {
     disks
         .into_iter()
-        .filter(|(_, kind)| kind.is_shown(prefs))
+        .filter(|(_, kind)| is_disk_shown(*kind, prefs))
         .map(|(entry, kind)| DesktopItem::from_disk(entry.clone(), *kind))
         .collect()
 }

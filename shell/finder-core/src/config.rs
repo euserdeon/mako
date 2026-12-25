@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use shell_core::{CoreError, ScreenRect};
 
+use crate::group::GroupBy;
 use crate::model::{FinderLocation, SortColumn, SortOrder, ViewMode};
+use crate::search::SearchFilter;
 use crate::theme::FinderThemeMode;
 
 /// Per-folder sort preference persisted inside `FinderConfig::folder_sorts`.
@@ -52,6 +54,89 @@ pub struct FinderConfig {
     /// Per-folder sort overrides keyed by normalized location (e.g. Downloads sorted by newest).
     #[serde(default)]
     pub folder_sorts: HashMap<String, FolderSortPref>,
+    /// What a folder is grouped by when nothing else was chosen for it.
+    #[serde(default)]
+    pub group_by: GroupBy,
+    /// What *Use Groups* goes back to.
+    #[serde(default = "default_last_group_by")]
+    pub last_group_by: GroupBy,
+    /// What each folder is grouped by, by the key of `folder_sorts`.
+    #[serde(default)]
+    pub folder_groups: HashMap<String, GroupBy>,
+    /// The columns of the list after the name, in order.
+    #[serde(default = "default_list_columns")]
+    pub list_columns: Vec<SortColumn>,
+    #[serde(default = "default_tags_column_width")]
+    pub tags_column_width: f32,
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
+    #[serde(default = "default_true")]
+    pub show_sidebar: bool,
+    /// The tab bar with a single tab too.
+    #[serde(default)]
+    pub show_tab_bar: bool,
+    /// The size of the files' names, in points.
+    #[serde(default = "default_text_size")]
+    pub text_size: u8,
+    /// Between the icons, 1 as they come.
+    #[serde(default = "default_grid_spacing")]
+    pub grid_spacing: f32,
+    /// The name at the right of the icon, not below it.
+    #[serde(default)]
+    pub labels_on_the_right: bool,
+    /// A line more under the name of an icon: how many items a folder has, how large a picture is.
+    #[serde(default)]
+    pub show_item_info: bool,
+    /// The size of the folders too, in the list.
+    #[serde(default)]
+    pub calculate_all_sizes: bool,
+    /// The last folders visited, the latest first.
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
+    /// The searches kept in the sidebar, macOS' smart folders.
+    #[serde(default)]
+    pub saved_searches: Vec<SavedSearch>,
+    /// The sections of the sidebar that show only their title.
+    #[serde(default)]
+    pub folded_sections: Vec<String>,
+}
+
+/// A search that is made again each time it is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub root: PathBuf,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "SearchFilter::is_none")]
+    pub filter: SearchFilter,
+}
+
+/// The most folders *Recent Folders* remembers, as on the Mac.
+const RECENT_FOLDERS: usize = 10;
+
+pub const TEXT_SIZES: [u8; 7] = [10, 11, 12, 13, 14, 15, 16];
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_last_group_by() -> GroupBy {
+    GroupBy::Kind
+}
+
+fn default_list_columns() -> Vec<SortColumn> {
+    vec![SortColumn::Size, SortColumn::Kind, SortColumn::Modified]
+}
+
+const fn default_tags_column_width() -> f32 {
+    120.0
+}
+
+const fn default_text_size() -> u8 {
+    12
+}
+
+const fn default_grid_spacing() -> f32 {
+    1.0
 }
 
 const fn default_version() -> u32 {
@@ -102,6 +187,22 @@ impl Default for FinderConfig {
             user_zoom_scale: default_user_zoom_scale(),
             window_rect: None,
             folder_sorts: HashMap::new(),
+            group_by: GroupBy::None,
+            last_group_by: default_last_group_by(),
+            folder_groups: HashMap::new(),
+            list_columns: default_list_columns(),
+            tags_column_width: default_tags_column_width(),
+            show_status_bar: true,
+            show_sidebar: true,
+            show_tab_bar: false,
+            text_size: default_text_size(),
+            grid_spacing: default_grid_spacing(),
+            labels_on_the_right: false,
+            show_item_info: false,
+            calculate_all_sizes: false,
+            recent_folders: Vec::new(),
+            saved_searches: Vec::new(),
+            folded_sections: Vec::new(),
         }
     }
 }
@@ -142,6 +243,90 @@ impl FinderConfig {
         self.list_column_widths[2] = self.list_column_widths[2].clamp(84.0, 320.0);
         self.list_column_widths[3] = self.list_column_widths[3].clamp(130.0, 360.0);
         self.user_zoom_scale = self.user_zoom_scale.clamp(0.75, 2.0);
+        self.tags_column_width = self.tags_column_width.clamp(64.0, 360.0);
+        self.text_size = self.text_size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+        self.grid_spacing = self.grid_spacing.clamp(0.5, 2.0);
+        // Each column once, and the name is always there.
+        let mut seen = vec![SortColumn::Name];
+        self.list_columns.retain(|column| !seen.contains(column) && {
+            seen.push(*column);
+            true
+        });
+        self.recent_folders.truncate(RECENT_FOLDERS);
+    }
+
+    /// How much larger than as they come the names of the files are.
+    pub fn text_scale(&self) -> f32 {
+        f32::from(self.text_size) / f32::from(default_text_size())
+    }
+
+    /// How wide a column of the list after the name is. The dates share theirs.
+    pub fn list_column_width(&self, column: SortColumn) -> f32 {
+        match column {
+            SortColumn::Name => self.list_column_widths[0],
+            SortColumn::Size => self.list_column_widths[1],
+            SortColumn::Kind => self.list_column_widths[2],
+            SortColumn::Modified | SortColumn::DateAdded | SortColumn::LastOpened => self.list_column_widths[3],
+            SortColumn::Tags => self.tags_column_width,
+        }
+    }
+
+    pub fn set_list_column_width(&mut self, column: SortColumn, width: f32) {
+        match column {
+            SortColumn::Name => self.list_column_widths[0] = width,
+            SortColumn::Size => self.list_column_widths[1] = width,
+            SortColumn::Kind => self.list_column_widths[2] = width,
+            SortColumn::Modified | SortColumn::DateAdded | SortColumn::LastOpened => {
+                self.list_column_widths[3] = width;
+            }
+            SortColumn::Tags => self.tags_column_width = width,
+        }
+    }
+
+    /// Shows the column of the list, or takes it out. The name stays.
+    pub fn toggle_list_column(&mut self, column: SortColumn) {
+        if column == SortColumn::Name {
+            return;
+        }
+        if let Some(at) = self.list_columns.iter().position(|&shown| shown == column) {
+            self.list_columns.remove(at);
+        } else {
+            self.list_columns.push(column);
+        }
+    }
+
+    /// What `location` is grouped by.
+    pub fn group_for_location(&self, location: &FinderLocation) -> GroupBy {
+        self.folder_groups.get(&Self::location_sort_key(location)).copied().unwrap_or(self.group_by)
+    }
+
+    pub fn set_group_for_location(&mut self, location: &FinderLocation, by: GroupBy) {
+        let key = Self::location_sort_key(location);
+        if self.folder_groups.len() >= 256 && !self.folder_groups.contains_key(&key) {
+            self.folder_groups.clear();
+        }
+        if by != GroupBy::None {
+            self.last_group_by = by;
+        }
+        self.folder_groups.insert(key, by);
+    }
+
+    /// Keeps a search in the sidebar.
+    pub fn save_search(&mut self, search: SavedSearch) {
+        if !self.saved_searches.contains(&search) {
+            self.saved_searches.push(search);
+        }
+    }
+
+    /// Says that `folder` was visited. Whether the list changed.
+    pub fn note_recent_folder(&mut self, folder: &Path) -> bool {
+        if self.recent_folders.first().is_some_and(|last| last == folder) {
+            return false;
+        }
+        self.recent_folders.retain(|known| known != folder);
+        self.recent_folders.insert(0, folder.to_path_buf());
+        self.recent_folders.truncate(RECENT_FOLDERS);
+        true
     }
 
     /// Canonical key used to remember per-folder sort order in `folder_sorts`.
@@ -155,6 +340,7 @@ impl FinderConfig {
             FinderLocation::Recents => "virtual:recents".to_string(),
             FinderLocation::Applications => "virtual:applications".to_string(),
             FinderLocation::ThisPc => "virtual:this_pc".to_string(),
+            FinderLocation::Trash => "virtual:trash".to_string(),
             FinderLocation::Tag(color) => format!("virtual:tag:{color:?}").to_ascii_lowercase(),
             FinderLocation::Search { root, .. } => format!(
                 "virtual:search:{}",
@@ -220,7 +406,8 @@ impl FinderConfig {
     }
 }
 
-#[cfg(test)]
+// Windows alone: only there are folders between the `\` of a path.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

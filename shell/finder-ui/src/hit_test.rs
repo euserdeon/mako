@@ -2,8 +2,9 @@
 
 use finder_core::{BatchRenameMode, BatchRenamePosition, SortColumn};
 pub use mako_chrome::TrafficLightKind;
+use shell_ui::RectF;
 
-use crate::layout::FinderLayout;
+use crate::layout::{FinderLayout, StripDeed};
 
 /// Quick action buttons inside the collapsible Preview / Inspector pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,12 +22,19 @@ pub enum FinderHitTarget {
     TrafficLight(TrafficLightKind),
     SidebarResizeHandle,
     SidebarItem { section_idx: usize, item_idx: usize },
+    /// The button that ejects the disk of a sidebar row.
+    SidebarEject { section_idx: usize, item_idx: usize },
     SidebarBackground,
+    /// The title of a section, which folds it.
+    SidebarSection(usize),
+    /// The size of the icons, in the status bar.
+    IconSizeTrack,
     ToolbarBack,
     ToolbarForward,
     ToolbarViewIcons,
     ToolbarViewList,
     ToolbarViewColumns,
+    ToolbarViewGallery,
     ToolbarActionShare,
     ToolbarActionTag,
     ToolbarActionMore,
@@ -36,6 +44,8 @@ pub enum FinderHitTarget {
     TabItem(usize),
     TabClose(usize),
     NewTabButton,
+    /// *Empty*, over what is in the Recycle Bin.
+    StripButton(StripDeed),
     ListColumnHeader(SortColumn),
     ListColumnDivider(usize),
     ListRow(usize),
@@ -47,6 +57,8 @@ pub enum FinderHitTarget {
     ScrollbarThumb,
     ScrollbarTrack,
     ContentEmpty,
+    /// The file the gallery shows large.
+    GalleryStage,
     QuickLookClose,
     QuickLookCopyPath,
     QuickLookOpen,
@@ -178,11 +190,19 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
     if layout.sidebar_rect.contains(x, y) {
         if layout.sidebar_scroll_viewport.contains(x, y) {
             for sec in &layout.sidebar_sections {
+                if sec.title_row.contains(x, y) {
+                    return FinderHitTarget::SidebarSection(sec.section_idx);
+                }
+                if sec.seen.is_some_and(|seen| !seen.contains(x, y)) {
+                    continue;
+                }
                 for item in &sec.items {
                     if item.rect.contains(x, y) {
-                        return FinderHitTarget::SidebarItem {
-                            section_idx: item.section_idx,
-                            item_idx: item.item_idx,
+                        let (section_idx, item_idx) = (item.section_idx, item.item_idx);
+                        return if item.eject.is_some_and(|eject| eject.contains(x, y)) {
+                            FinderHitTarget::SidebarEject { section_idx, item_idx }
+                        } else {
+                            FinderHitTarget::SidebarItem { section_idx, item_idx }
                         };
                     }
                 }
@@ -209,6 +229,9 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if tb.view_columns_btn.contains(x, y) {
             return FinderHitTarget::ToolbarViewColumns;
         }
+        if tb.view_gallery_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarViewGallery;
+        }
         if tb.action_share_btn.contains(x, y) {
             return FinderHitTarget::ToolbarActionShare;
         }
@@ -227,6 +250,21 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
             return FinderHitTarget::ToolbarSearch;
         }
         return FinderHitTarget::ToolbarDragArea;
+    }
+
+    if let Some(track) = layout.icon_size_track {
+        let around = 9.0 * layout.scale;
+        let reach = RectF::new(track.x - around, track.y - around, track.width + around * 2.0, track.height + around * 2.0);
+        if reach.contains(x, y) {
+            return FinderHitTarget::IconSizeTrack;
+        }
+    }
+
+    if let Some(strip) = &layout.strip
+        && strip.rect.contains(x, y)
+    {
+        let button = strip.buttons.iter().find(|button| button.rect.contains(x, y));
+        return button.map_or(FinderHitTarget::None, |button| FinderHitTarget::StripButton(button.deed));
     }
 
     // 6. Optional Tab Strip
@@ -335,6 +373,9 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
             if cell.rect.contains(x, y) {
                 return FinderHitTarget::IconCell(cell.visible_idx);
             }
+        }
+        if layout.gallery.is_some_and(|gallery| y < gallery.strip.y) {
+            return FinderHitTarget::GalleryStage;
         }
         for col in &layout.miller_columns {
             if col.divider_rect.contains(x, y) {

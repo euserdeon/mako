@@ -4,12 +4,12 @@
 mod app;
 mod drop_target;
 mod explorer_icons;
-mod files;
+pub(crate) mod files;
 mod frames;
 mod keep_alive;
 mod quick_look;
 mod service;
-mod shell_open;
+pub(crate) mod shell_open;
 #[cfg(test)]
 mod snapshot;
 mod stacking;

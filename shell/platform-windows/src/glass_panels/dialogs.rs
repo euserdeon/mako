@@ -972,11 +972,15 @@ pub(super) struct ConfirmPanel {
     pub(super) confirm_label: String,
     pub(super) cancel_label: String,
     pub(super) destructive: bool,
+    /// A third answer, to the left of the others. Empty where there is none.
+    pub(super) other_label: String,
     pub(super) confirmed: bool,
-    pub(super) focus_idx: usize, // 0 = Confirm, 1 = Cancel
+    pub(super) other: bool,
+    pub(super) focus_idx: usize, // 0 = Confirm, 1 = Cancel, 2 = the third
     pub(super) pressed: Option<usize>,
     pub(super) ok_btn: UiRect,
     pub(super) cancel_btn: UiRect,
+    pub(super) other_btn: UiRect,
 }
 
 impl GlassPanelController for ConfirmPanel {
@@ -985,13 +989,13 @@ impl GlassPanelController for ConfirmPanel {
     }
 
     fn size_dip(&self) -> (f32, f32) {
-        (360.0, 168.0)
+        (if self.other_label.is_empty() { 360.0 } else { 412.0 }, 168.0)
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
         let s = c.scale;
         let pad = 20.0 * s;
-        let inner_w = 360.0 * s - pad * 2.0;
+        let inner_w = self.size_dip().0 * s - pad * 2.0;
 
         c.draw_text(
             &self.title,
@@ -1023,23 +1027,11 @@ impl GlassPanelController for ConfirmPanel {
             self.cancel_btn = UiRect::new(0.0, 0.0, 0.0, 0.0);
         } else {
             self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
-            let cancel_hov = c.over(hover_pt, self.cancel_btn);
-            let cancel_prs = self.pressed == Some(1);
-            c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov || cancel_prs);
-            if cancel_prs {
-                c.fill_rounded_rect(self.cancel_btn, 9.0 * s, c.hover_rgb(), 0.14);
-            }
-            if self.focus_idx == 1 {
-                c.draw_focus_ring(self.cancel_btn, 9.0 * s);
-            }
-            c.draw_text(
-                &self.cancel_label,
-                self.cancel_btn,
-                FontRole::Regular,
-                TextAlign::Center,
-                c.text_rgb(),
-                0.94,
-            );
+            self.draw_plain(c, hover_pt, 1);
+        }
+        if !self.other_label.is_empty() {
+            self.other_btn = UiRect::new(pad, btn_y, self.cancel_btn.x - 10.0 * s - pad, 32.0 * s);
+            self.draw_plain(c, hover_pt, 2);
         }
 
         let ok_rgb = if self.destructive {
@@ -1081,6 +1073,11 @@ impl GlassPanelController for ConfirmPanel {
             self.pressed = Some(1);
             return PanelAction::Redraw;
         }
+        if !self.other_label.is_empty() && self.other_btn.contains(lx, ly) {
+            self.focus_idx = 2;
+            self.pressed = Some(2);
+            return PanelAction::Redraw;
+        }
         self.pressed = None;
         PanelAction::None
     }
@@ -1097,6 +1094,10 @@ impl GlassPanelController for ConfirmPanel {
             self.confirmed = false;
             return PanelAction::Close(PanelOutcome::Closed);
         }
+        if pressed == 2 && self.other_btn.contains(lx, ly) {
+            self.other = true;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
         PanelAction::Redraw
     }
 
@@ -1107,14 +1108,48 @@ impl GlassPanelController for ConfirmPanel {
         } else if (vk == VK_TAB.0 || vk == VK_LEFT.0 || vk == VK_RIGHT.0)
             && !self.cancel_label.is_empty()
         {
-            self.focus_idx = 1 - self.focus_idx;
+            // As they are from left to right.
+            let order: &[usize] = if self.other_label.is_empty() { &[1, 0] } else { &[2, 1, 0] };
+            let at = order.iter().position(|&one| one == self.focus_idx).unwrap_or(0);
+            let step = if vk == VK_LEFT.0 { order.len() - 1 } else { 1 };
+            self.focus_idx = order[(at + step) % order.len()];
             PanelAction::Redraw
         } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
             self.confirmed = self.focus_idx == 0 || self.cancel_label.is_empty();
+            self.other = self.focus_idx == 2;
             PanelAction::Close(PanelOutcome::Closed)
         } else {
             PanelAction::None
         }
+    }
+}
+
+/// What was chosen of three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Goes ahead with what was asked.
+    Yes,
+    No,
+    /// The third one, which is on the left.
+    Other,
+}
+
+/// Asks something that has a third answer: `labels` are to go ahead, not to, and the third, which has
+/// the focus, as it does no harm.
+pub fn show_choice_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    (title, body): (&str, &str),
+    [confirm, cancel, other]: [&str; 3],
+    backdrop: GlassBackdropContext<'_>,
+) -> Answer {
+    let panel = ConfirmPanel::choice(title, body, [confirm, cancel, other]);
+    let panel = run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop);
+    match panel {
+        ConfirmPanel { other: true, .. } => Answer::Other,
+        ConfirmPanel { confirmed: true, .. } => Answer::Yes,
+        _ => Answer::No,
     }
 }
 
@@ -1131,7 +1166,7 @@ pub fn show_confirm_dialog(
     backdrop: GlassBackdropContext<'_>,
 ) -> bool {
     let panel = ConfirmPanel::new(title, body, confirm_label, cancel_label, destructive);
-    run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop)
+    run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop).confirmed
 }
 
 /// Asks the user to let `mako-ctl` control this Mako, which has the rights of an administrator. It
@@ -1143,7 +1178,7 @@ pub fn show_allow_tools_dialog(
     lang: Language,
     backdrop: GlassBackdropContext<'_>,
 ) -> bool {
-    run_confirm_panel(ConfirmPanel::allow_tools(lang), monitor_rect, theme, dpi_scale, backdrop)
+    run_confirm_panel(ConfirmPanel::allow_tools(lang), monitor_rect, theme, dpi_scale, backdrop).confirmed
 }
 
 /// Splits `text` into lines no wider than `width`, keeping its own line breaks, cutting after
@@ -1195,6 +1230,27 @@ pub(super) fn wrap(text: &str, width: f32, most: usize, measure: &mut dyn FnMut(
 }
 
 impl ConfirmPanel {
+    pub(super) fn choice(title: &str, body: &str, [confirm, cancel, other]: [&str; 3]) -> Self {
+        Self { other_label: other.to_string(), focus_idx: 2, ..Self::new(title, body, confirm, cancel, false) }
+    }
+
+    /// One of the buttons that do not go ahead: 1 cancels, 2 is the third.
+    fn draw_plain(&self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>, which: usize) {
+        let s = c.scale;
+        let (rect, label) =
+            if which == 1 { (self.cancel_btn, &self.cancel_label) } else { (self.other_btn, &self.other_label) };
+        let pressed = self.pressed == Some(which);
+        let hovered = c.over(hover_pt, rect);
+        c.draw_card(rect, 9.0 * s, hovered || pressed);
+        if pressed {
+            c.fill_rounded_rect(rect, 9.0 * s, c.hover_rgb(), 0.14);
+        }
+        if self.focus_idx == which {
+            c.draw_focus_ring(rect, 9.0 * s);
+        }
+        c.draw_text(label, rect, FontRole::Regular, TextAlign::Center, c.text_rgb(), 0.94);
+    }
+
     /// The body in as many lines as there is room for between the title and the buttons.
     pub(super) fn body_lines(c: &PanelCanvas<'_>, body: &str, width: f32) -> Vec<String> {
         let mut measure = |text: &str| c.measure_text_w(text, FontRole::Small);
@@ -1209,11 +1265,14 @@ impl ConfirmPanel {
             confirm_label: confirm.to_string(),
             cancel_label: cancel.to_string(),
             destructive,
+            other_label: String::new(),
             confirmed: false,
+            other: false,
             focus_idx: 0,
             pressed: None,
             ok_btn: zero,
             cancel_btn: zero,
+            other_btn: zero,
         }
     }
 
@@ -1231,7 +1290,7 @@ fn run_confirm_panel(
     theme: &DockTheme,
     dpi_scale: f32,
     backdrop: GlassBackdropContext<'_>,
-) -> bool {
+) -> ConfirmPanel {
     let _ = run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
         AnchorPlacement::Below,
@@ -1245,6 +1304,6 @@ fn run_confirm_panel(
         &mut panel,
         None,
     );
-    panel.confirmed
+    panel
 }
 

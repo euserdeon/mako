@@ -124,6 +124,12 @@ pub enum FinderMessage {
     CustomIconsChanged,
     /// Empty the clipboard history, but for what is pinned.
     ClearClipboard,
+    /// Show the clipboard history, as its key does.
+    ShowClipboard,
+    /// Put a folder at the end of the Dock.
+    AddFolder {
+        path: String,
+    },
 }
 
 /// The longest message Mako's programs take, its line break included.
@@ -147,6 +153,7 @@ impl FinderMessage {
             {
                 Err(Refusal::Malformed)
             }
+            Self::AddFolder { path } if path.trim().is_empty() || !may_be_a_file(path) => Err(Refusal::Malformed),
             _ => Ok(message),
         }
     }

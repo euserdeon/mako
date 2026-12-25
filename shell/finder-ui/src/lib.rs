@@ -8,11 +8,12 @@ pub mod layout;
 pub mod scroll;
 
 pub use controller::{
-    ContextMenuKind, DirtyRegion, FinderController, FinderEffect, FinderFocus, KeyCode, Modifiers,
-    MouseButton, UiInput,
+    ContextMenuKind, DirtyRegion, FinderCommand, FinderController, FinderEffect, FinderFocus,
+    KeyCode, MenuFacts, Modifiers, MouseButton, Place, Spacing, UiInput,
 };
 pub use hit_test::{FinderHitTarget, InspectorActionKind, TrafficLightKind, hit_test};
 pub use layout::{
+    StripButton, StripDeed, StripLayout,
     BatchRenameLayout, ColumnHeaderLayout, FinderLayout, GoToFolderLayout, IconCellLayout,
     ListRowLayout, MillerColumnLayout, MillerInspectorLayout, PathBarSegmentLayout,
     PreviewInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout,

@@ -1770,7 +1770,6 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
     let mon_rect = ctx.monitor.metrics.screen_rect;
     let dpi = ctx.monitor.metrics.dpi_scale;
     let target_hwnd = ctx.active_app.hwnd;
-    let is_finder = ctx.active_app.is_finder_or_desktop;
 
     match cmd {
         // --- Mako Menu ---
@@ -1868,7 +1867,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
 
         // --- App Lifecycle Menu ---
         CMD_APP_ABOUT => {
-            if is_finder {
+            if ctx.active_app.app_id == "mako-finder" {
                 let info = query_system_info(mon_rect, dpi, ctx.gpu_active);
                 show_about_mako_dialog(mon_rect, ctx.theme, dpi, info, ctx.lang, ctx.backdrop);
             } else {
