@@ -874,6 +874,9 @@ impl CalcScene {
                             let base = mix_argb(palette.utility_rest, palette.utility_hover, hover_a);
                             (mix_argb(base, palette.utility_pressed, press_a), palette.text_primary)
                         }
+                        KeyRole::Scientific if is_pending && view.focused_window => {
+                            (palette.op_selected_bg, palette.op_selected_fg)
+                        }
                         KeyRole::Scientific => {
                             let base = mix_argb(palette.sci_rest, palette.sci_hover, hover_a);
                             (mix_argb(base, palette.sci_pressed, press_a), palette.text_primary)
@@ -914,9 +917,16 @@ impl CalcScene {
                     ProgKey::Op(ProgOp::Sub) => draw_minus_icon(canvas, rect.center_x(), rect.center_y(), s, fg),
                     ProgKey::Op(ProgOp::Add) => draw_plus_icon(canvas, rect.center_x(), rect.center_y(), s, fg),
                     ProgKey::Equals => draw_equals_icon(canvas, rect.center_x(), rect.center_y(), s, fg),
-                    ProgKey::ShiftLeft1 | ProgKey::ShiftRight1 => {
+                    ProgKey::ShiftLeft1
+                    | ProgKey::ShiftRight1
+                    | ProgKey::Op(ProgOp::ShiftLeft | ProgOp::ShiftRight) => {
                         let lbl = key.label(prog.clear_button_is_ac(), view.lang);
-                        text.draw_text_centered(canvas, lbl, rect, FontFace::Mono, (12.5 * s).round(), fg);
+                        let sz = if lbl.len() > 2 {
+                            (10.5 * s).round()
+                        } else {
+                            (12.5 * s).round()
+                        };
+                        text.draw_text_centered(canvas, lbl, rect, FontFace::Mono, sz, fg);
                     }
                     ProgKey::ByteFlip | ProgKey::WordFlip => {
                         let lbl = key.label(prog.clear_button_is_ac(), view.lang);
