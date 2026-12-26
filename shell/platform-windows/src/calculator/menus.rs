@@ -64,7 +64,7 @@ pub(crate) fn mode_menu_entries(
             shortcut_text: Some("Ctrl+3".to_string()),
             checked: active_mode == CalcMode::Programmer,
             destructive: false,
-            enabled: false,
+            enabled: true,
         },
         GlassMenuEntry::Separator,
         GlassMenuEntry::Item {
@@ -203,6 +203,7 @@ pub(crate) enum CalcMenuAction {
     MathNotesPlaceholder,
     ToggleHistory,
     ToggleRpn,
+    ToggleBinaryPanel,
     ToggleThousands,
     SetDecimalPlaces(Option<u8>),
     Minimize,
@@ -218,6 +219,7 @@ pub(crate) struct CalcMenuState {
     pub(crate) mode: CalcMode,
     pub(crate) convert_enabled: bool,
     pub(crate) rpn_enabled: bool,
+    pub(crate) prog_show_binary: bool,
     pub(crate) history_open: bool,
     pub(crate) has_history: bool,
     pub(crate) thousands_separator: bool,
@@ -317,7 +319,7 @@ pub(crate) fn build_app_menus(
             )
             .shown_on("Ctrl+3")
             .checked_if(state.mode == CalcMode::Programmer)
-            .enabled_if(false),
+            .enabled_if(free),
         AppMenuRow::Separator,
         actions
             .row(t.mode_convert, &CalcMenuAction::ConvertPlaceholder)
@@ -339,6 +341,11 @@ pub(crate) fn build_app_menus(
             .shown_on("Ctrl+R")
             .checked_if(state.rpn_enabled)
             .enabled_if(free && state.mode != CalcMode::Programmer && !state.convert_enabled),
+        actions
+            .row(t.prog_show_binary, &CalcMenuAction::ToggleBinaryPanel)
+            .shown_on("Ctrl+B")
+            .checked_if(state.prog_show_binary)
+            .enabled_if(free && state.mode == CalcMode::Programmer),
         AppMenuRow::Separator,
         actions
             .row(t.menu_thousands, &CalcMenuAction::ToggleThousands)
@@ -387,8 +394,10 @@ pub(crate) fn shortcut_card_lines(lang: Language) -> Vec<(String, String)> {
     vec![
         (t.mode_basic.to_string(), "Ctrl+1".to_string()),
         (t.mode_scientific.to_string(), "Ctrl+2".to_string()),
+        (t.mode_programmer.to_string(), "Ctrl+3".to_string()),
         (t.shortcut_history.to_string(), "Ctrl+H".to_string()),
         (t.shortcut_rpn.to_string(), "Ctrl+R".to_string()),
+        (t.shortcut_binary.to_string(), "Ctrl+B".to_string()),
         (t.menu_copy_result.to_string(), "Ctrl+C".to_string()),
         (t.menu_copy_expr.to_string(), "Ctrl+Shift+C".to_string()),
         (ui.paste.to_string(), "Ctrl+V".to_string()),
@@ -417,6 +426,7 @@ mod tests {
                     mode: CalcMode::Scientific,
                     convert_enabled: false,
                     rpn_enabled: true,
+                    prog_show_binary: false,
                     history_open: true,
                     has_history: true,
                     thousands_separator: true,
@@ -431,7 +441,8 @@ mod tests {
             let t = calculator_strings_in(lang);
             assert!(testing::is_on(&menus, t.mode_scientific));
             assert!(!testing::is_on(&menus, t.mode_basic));
-            assert!(!testing::can(&menus, t.mode_programmer));
+            assert!(testing::can(&menus, t.mode_programmer));
+            assert!(!testing::can(&menus, t.prog_show_binary));
             assert!(!testing::can(&menus, t.mode_convert));
             assert!(!testing::can(&menus, t.mode_math_notes));
             assert!(testing::is_on(&menus, t.menu_show_history));
@@ -458,6 +469,7 @@ mod tests {
                 mode: CalcMode::Basic,
                 convert_enabled: false,
                 rpn_enabled: false,
+                prog_show_binary: false,
                 history_open: false,
                 has_history: false,
                 thousands_separator: false,

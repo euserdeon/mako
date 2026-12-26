@@ -10,13 +10,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use calc_core::{
-    AngleUnit, BinaryOp, CalcDecimal, CalcMode, CalculatorEngine, ConstKind, FnLabels,
-    FormatOptions, HistoryEntry, PostfixOp,
+    AngleUnit, BinaryOp, CalcDecimal, CalcMode, CalculatorEngine, CharView, ConstKind, FnLabels,
+    FormatOptions, HistoryEntry, PostfixOp, ProgBase, ProgOp, WordSize,
 };
 use mako_chrome::WindowChromeState;
 use mako_ui::motion::{DampedSpring, MotionPreference};
 use mako_ui::widgets::button::ButtonPhysics;
-use mako_ui::{Canvas, ThemeTokens};
+use mako_ui::{Canvas, TextEngine, ThemeTokens};
 use shell_core::{GlassProfile, Language, ScreenRect};
 
 use super::layered_host::{shadow_margin_px, window_frame_size_px};
@@ -114,6 +114,8 @@ struct SnapshotOpts {
     scale: f32,
     sidebar_t: f32,
     sci_mode_t: f32,
+    prog_mode: bool,
+    prog_show_binary: bool,
     rpn_enabled: bool,
     tooltip_key: Option<SciKey>,
     hovered: Option<CalcHit>,
@@ -130,6 +132,8 @@ impl SnapshotOpts {
             scale,
             sidebar_t,
             sci_mode_t: 0.0,
+            prog_mode: false,
+            prog_show_binary: false,
             rpn_enabled: false,
             tooltip_key: None,
             hovered: None,
@@ -141,7 +145,8 @@ impl SnapshotOpts {
     }
 }
 
-fn render_snapshot(
+fn render_snapshot_with_text(
+    text: &mut TextEngine,
     engine: &CalculatorEngine,
     entries: &[HistoryEntry],
     opts: SnapshotOpts,
@@ -150,10 +155,12 @@ fn render_snapshot(
     let lang = Language::PtBr;
     let labels = FnLabels::for_language(lang);
     let display = engine.display_state(lang, true, None, &labels);
-    let layout = CalcLayout::compute_mode(
+    let layout = CalcLayout::compute_all(
         opts.scale,
         opts.sidebar_t,
         opts.sci_mode_t,
+        opts.prog_mode,
+        opts.prog_show_binary,
         opts.rpn_enabled,
         entries,
         NOW_UNIX_S,
@@ -177,7 +184,6 @@ fn render_snapshot(
         pixels[y * w..(y + 1) * w].fill(px);
     }
 
-    let mut text = build_compact_text_engine();
     let mut scene = CalcScene::default();
     let tokens = ThemeTokens::new(opts.dark);
     let mut chrome = WindowChromeState::new(CalcLayout::capabilities(false));
@@ -231,6 +237,7 @@ fn render_snapshot(
         has_memory: engine.has_memory(),
         rpn_z: rpn_z_str.as_deref(),
         rpn_y: rpn_y_str.as_deref(),
+        prog: opts.prog_mode.then_some(&engine.programmer),
         tooltip,
         focused_window: true,
         modal_open: false,
@@ -250,8 +257,18 @@ fn render_snapshot(
         history_scroll_px: 0.0,
     };
     let mut canvas = Canvas::new(&mut pixels, w, h);
-    scene.draw(&mut canvas, &mut text, &view, &dirty, (margin, margin));
+    scene.draw(&mut canvas, text, &view, &dirty, (margin, margin));
     (w, h, pixels)
+}
+
+fn render_snapshot(
+    engine: &CalculatorEngine,
+    entries: &[HistoryEntry],
+    opts: SnapshotOpts,
+    dirty_override: Option<Vec<ScreenRect>>,
+) -> (usize, usize, Vec<u32>) {
+    let mut text = build_compact_text_engine();
+    render_snapshot_with_text(&mut text, engine, entries, opts, dirty_override)
 }
 
 #[test]
@@ -369,6 +386,53 @@ fn calculator_snapshot() {
         ..SnapshotOpts::basic(true, 2.0, 0.0)
     }, None));
 
+    // Programmer 7x6 snapshots (compact, 64-bit binary panel + Unicode/ASCII, Oct disabled keys).
+    let mut eng_prog = CalculatorEngine::new();
+    eng_prog.mode = CalcMode::Programmer;
+    eng_prog.programmer.set_base(ProgBase::Hex);
+    eng_prog.programmer.set_value(0x1234_ABCD);
+    save("prog_dark_2x.png", true, render_snapshot(&eng_prog, &[], SnapshotOpts {
+        prog_mode: true,
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+
+    let mut eng_prog_bin = CalculatorEngine::new();
+    eng_prog_bin.mode = CalcMode::Programmer;
+    eng_prog_bin.programmer.set_base(ProgBase::Hex);
+    eng_prog_bin.programmer.set_word_size(WordSize::W32);
+    eng_prog_bin.programmer.char_view = CharView::Unicode;
+    eng_prog_bin.programmer.show_binary = true;
+    eng_prog_bin.programmer.set_value(0x03C0);
+    save("prog_dark_binary_2x.png", true, render_snapshot(&eng_prog_bin, &[], SnapshotOpts {
+        prog_mode: true,
+        prog_show_binary: true,
+        hovered: Some(CalcHit::ProgBit(7)),
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+
+    let mut eng_prog_light = CalculatorEngine::new();
+    eng_prog_light.mode = CalcMode::Programmer;
+    eng_prog_light.programmer.set_base(ProgBase::Dec);
+    eng_prog_light.programmer.set_word_size(WordSize::W8);
+    eng_prog_light.programmer.char_view = CharView::Ascii;
+    eng_prog_light.programmer.show_binary = true;
+    eng_prog_light.programmer.set_value(0x41);
+    save("prog_light_binary_1x.png", false, render_snapshot(&eng_prog_light, &[], SnapshotOpts {
+        prog_mode: true,
+        prog_show_binary: true,
+        ..SnapshotOpts::basic(false, 1.0, 0.0)
+    }, None));
+
+    let mut eng_prog_oct = CalculatorEngine::new();
+    eng_prog_oct.mode = CalcMode::Programmer;
+    eng_prog_oct.programmer.set_base(ProgBase::Oct);
+    eng_prog_oct.programmer.set_value(0o755);
+    eng_prog_oct.programmer.input_binary(ProgOp::Or);
+    save("prog_dark_oct_1x.png", true, render_snapshot(&eng_prog_oct, &[], SnapshotOpts {
+        prog_mode: true,
+        ..SnapshotOpts::basic(true, 1.0, 0.0)
+    }, None));
+
     // Render compact Liquid Glass delete confirmation alert matching `pasted-image-1.png`.
     let t = shell_core::i18n::calculator_strings_in(Language::PtBr);
     let (aw, ah, apx) = render_compact_alert_cpu_bgra(
@@ -441,6 +505,71 @@ fn compact_text_engine_keeps_zero_emoji_cache_and_lazy_mono() {
     assert!(ascii_n <= 12, "ascii tables exceeded compact cap: {ascii_n}");
     assert!(glyph_n <= 256, "glyph cache exceeded compact cap: {glyph_n}");
     assert_eq!(cluster_n, 0, "calculator must never populate cluster/emoji cache");
+}
+
+#[test]
+fn basic_and_scientific_never_load_mono_font() {
+    let mut text = build_compact_text_engine();
+    assert!(!text.mono_loaded(), "Mono must start unloaded");
+
+    let mut eng = CalculatorEngine::new();
+    eng.input_digit(4);
+    eng.input_digit(2);
+    let _ = render_snapshot_with_text(
+        &mut text,
+        &eng,
+        &sample_history_entries(),
+        SnapshotOpts::basic(true, 1.0, 1.0),
+        None,
+    );
+    assert!(!text.mono_loaded(), "Basic + History must never load Mono");
+
+    eng.mode = CalcMode::Scientific;
+    eng.set_second_layer(true);
+    eng.angle_unit = AngleUnit::Rad;
+    let _ = render_snapshot_with_text(
+        &mut text,
+        &eng,
+        &[],
+        SnapshotOpts {
+            sci_mode_t: 1.0,
+            tooltip_key: Some(SciKey::YRoot),
+            ..SnapshotOpts::basic(true, 1.0, 0.0)
+        },
+        None,
+    );
+    assert!(!text.mono_loaded(), "Scientific + 2nd + tooltip must never load Mono");
+
+    eng.mode = CalcMode::Basic;
+    eng.set_rpn_enabled(true);
+    let _ = render_snapshot_with_text(
+        &mut text,
+        &eng,
+        &[],
+        SnapshotOpts {
+            rpn_enabled: true,
+            ..SnapshotOpts::basic(true, 1.0, 0.0)
+        },
+        None,
+    );
+    assert!(!text.mono_loaded(), "Basic RPN must never load Mono");
+
+    eng.set_rpn_enabled(false);
+    eng.mode = CalcMode::Programmer;
+    eng.programmer.show_binary = true;
+    eng.programmer.set_value(0x41);
+    let _ = render_snapshot_with_text(
+        &mut text,
+        &eng,
+        &[],
+        SnapshotOpts {
+            prog_mode: true,
+            prog_show_binary: true,
+            ..SnapshotOpts::basic(true, 1.0, 0.0)
+        },
+        None,
+    );
+    assert!(text.mono_loaded(), "Programmer mode must lazily initialize Mono");
 }
 
 #[test]

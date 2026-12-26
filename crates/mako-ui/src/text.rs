@@ -475,6 +475,11 @@ impl TextEngine {
         self.resolve_slot(FontFaceSlot::Mono).is_some()
     }
 
+    /// True if the monospace face has already been initialized, without triggering lazy load.
+    pub fn mono_loaded(&self) -> bool {
+        self.mono.get().is_some()
+    }
+
     /// Installs the monospace TrueType face lazily on first monospace text preview.
     pub fn set_mono_font(&mut self, bytes: &[u8]) {
         Self::install_optional_font(&mut self.mono, bytes);
