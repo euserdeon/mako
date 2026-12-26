@@ -2331,6 +2331,137 @@ catalog! {
 }
 
 catalog! {
+    /// What Mako Calculator says.
+    pub struct CalculatorStrings {
+        app_name,
+        mode_basic,
+        mode_scientific,
+        mode_programmer,
+        mode_convert,
+        mode_math_notes,
+        mode_rpn,
+        error_undefined,
+        error_generic,
+        history_title,
+        history_empty,
+        history_today,
+        history_yesterday,
+        history_last_7_days,
+        history_last_30_days,
+        history_copy_expr,
+        history_copy_result,
+        history_send_notes,
+        history_delete_item,
+        history_clear_all,
+        delete_one_title,
+        delete_all_title,
+        delete_body,
+        cancel,
+        delete_confirm,
+        menu_calc,
+        menu_export_history,
+        menu_copy_result,
+        menu_copy_expr,
+        menu_clear,
+        menu_clear_all,
+        menu_show_history,
+        menu_thousands,
+        menu_decimal_places,
+        decimal_auto,
+        menu_always_on_top,
+        menu_shortcuts,
+        about_calc,
+        export_filter_txt,
+        tooltip_history,
+        tooltip_mode,
+        tooltip_trash,
+        tooltip_overflow,
+        tooltip_swap_units,
+        fn_sin,
+        fn_cos,
+        fn_tan,
+        fn_asin,
+        fn_acos,
+        fn_atan,
+        fn_sinh,
+        fn_cosh,
+        fn_tanh,
+        fn_asinh,
+        fn_acosh,
+        fn_atanh,
+        label_rand,
+        label_rad,
+        label_deg,
+        tip_second,
+        tip_square,
+        tip_cube,
+        tip_pow,
+        tip_exp,
+        tip_pow10,
+        tip_pow2,
+        tip_log_y,
+        tip_log2,
+        tip_reciprocal,
+        tip_sqrt,
+        tip_cbrt,
+        tip_yroot,
+        tip_ln,
+        tip_log10,
+        tip_factorial,
+        tip_ee,
+        tip_rand,
+        tip_mc,
+        tip_m_plus,
+        tip_m_minus,
+        tip_mr,
+        tip_angle,
+        prog_show_binary,
+        prog_hide_binary,
+        prog_signed,
+        prog_unsigned,
+        prog_ascii,
+        prog_unicode,
+        prog_char_off,
+        prog_byte_flip,
+        prog_word_flip,
+        prog_base_hex,
+        prog_base_dec,
+        prog_base_oct,
+        prog_base_bin,
+        prog_bits_fmt,
+        cat_angle,
+        cat_area,
+        cat_currency,
+        cat_data,
+        cat_energy,
+        cat_force,
+        cat_fuel,
+        cat_length,
+        cat_power,
+        cat_pressure,
+        cat_speed,
+        cat_temperature,
+        cat_time,
+        cat_volume,
+        cat_weight,
+        currency_approx_note,
+        currency_refresh,
+        currency_offline,
+        currency_updated_fmt,
+        rpn_drop,
+        shortcuts_title,
+        shortcut_modes,
+        shortcut_convert,
+        shortcut_math_notes,
+        shortcut_history,
+        shortcut_rpn,
+        shortcut_binary,
+        shortcut_clear_all,
+        shortcut_always_on_top,
+    }
+}
+
+catalog! {
     /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
     pub struct UiStrings (lang) {
         // Top-level horizontal menus
@@ -2925,6 +3056,22 @@ pub const fn media_strings_in(lang: Language) -> &'static MediaStrings {
     }
 }
 
+/// Mako Calculator's texts in the language this process speaks.
+pub fn calculator_strings() -> &'static CalculatorStrings {
+    calculator_strings_in(active_language())
+}
+
+pub const fn calculator_strings_in(lang: Language) -> &'static CalculatorStrings {
+    match lang {
+        Language::PtBr => &pt_br::CALCULATOR,
+        Language::EnUs => &en_us::CALCULATOR,
+        Language::EsEs => &es_es::CALCULATOR,
+        Language::FrFr => &fr_fr::CALCULATOR,
+        Language::DeDe => &de_de::CALCULATOR,
+        Language::ItIt => &it_it::CALCULATOR,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3010,6 +3157,7 @@ mod tests {
             all.extend(space_strings(lang).entries());
             all.extend(sonari_strings_in(lang).entries());
             all.extend(media_strings_in(lang).entries());
+            all.extend(calculator_strings_in(lang).entries());
             all.extend(ui_strings(lang).entries());
             all.extend(crate::calendar::calendar_strings(lang).entries());
             all
