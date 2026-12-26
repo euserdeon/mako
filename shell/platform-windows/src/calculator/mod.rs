@@ -229,9 +229,11 @@ impl CalculatorApp {
         chrome.on_focus_changed(true);
 
         let (ipc_tx, ipc_rx) = mpsc::channel();
-        let layout = CalcLayout::compute(
+        let layout = CalcLayout::compute_mode(
             scale,
             sidebar_init,
+            0.0,
+            false,
             engine.history.entries(),
             unix_now_s(),
             utc_offset,
@@ -334,9 +336,11 @@ impl CalculatorApp {
     }
 
     fn recompute_layout(&mut self) {
-        self.layout = CalcLayout::compute(
+        self.layout = CalcLayout::compute_mode(
             self.scale,
             self.sidebar_spring.value.clamp(0.0, 1.0),
+            0.0,
+            false,
             self.engine.history.entries(),
             unix_now_s(),
             self.utc_offset_secs,
@@ -627,7 +631,7 @@ impl CalculatorApp {
                     ctx.request_full_redraw();
                 }
             }
-            CalcHit::Display => {}
+            CalcHit::Display | CalcHit::SciKey(_) | CalcHit::RpnPill(_) => {}
         }
     }
 }

@@ -51,6 +51,11 @@ pub(crate) struct CalcPalette {
     pub(crate) utility_rest: u32,
     pub(crate) utility_hover: u32,
     pub(crate) utility_pressed: u32,
+    pub(crate) sci_rest: u32,
+    pub(crate) sci_hover: u32,
+    pub(crate) sci_pressed: u32,
+    pub(crate) sci_toggled: u32,
+    pub(crate) sci_toggled_rim: u32,
     pub(crate) op_rest: u32,
     pub(crate) op_hover: u32,
     pub(crate) op_pressed: u32,
@@ -89,6 +94,11 @@ impl CalcPalette {
                 utility_rest: 0xFF_5C5C60,
                 utility_hover: 0xFF_707075,
                 utility_pressed: 0xFF_8C8C92,
+                sci_rest: 0xFF_2A2A2D,
+                sci_hover: 0xFF_3A3A3F,
+                sci_pressed: 0xFF_505056,
+                sci_toggled: 0xFF_636368,
+                sci_toggled_rim: 0x40_FFFFFF,
                 op_rest: 0xFF_FF9F0A,
                 op_hover: 0xFF_FFB340,
                 op_pressed: 0xFF_FFD180,
@@ -124,6 +134,11 @@ impl CalcPalette {
                 utility_rest: 0xFF_D6D6DC,
                 utility_hover: 0xFF_C8C8D0,
                 utility_pressed: 0xFF_B4B4BE,
+                sci_rest: 0xFF_E6E6EC,
+                sci_hover: 0xFF_D8D8E0,
+                sci_pressed: 0xFF_C4C4CE,
+                sci_toggled: 0xFF_B8B8C2,
+                sci_toggled_rim: 0x30_000000,
                 op_rest: 0xFF_FF9500,
                 op_hover: 0xFF_FFA726,
                 op_pressed: 0xFF_D97E00,
@@ -445,6 +460,10 @@ impl CalcScene {
                 KeyRole::Utility => {
                     let base = mix_argb(palette.utility_rest, palette.utility_hover, hover_a);
                     (mix_argb(base, palette.utility_pressed, press_a), palette.text_primary)
+                }
+                KeyRole::Scientific => {
+                    let base = mix_argb(palette.sci_rest, palette.sci_hover, hover_a);
+                    (mix_argb(base, palette.sci_pressed, press_a), palette.text_primary)
                 }
                 KeyRole::Operator if is_pending && view.focused_window => {
                     (palette.op_selected_bg, palette.op_selected_fg)
