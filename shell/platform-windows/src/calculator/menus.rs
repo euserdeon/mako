@@ -5,9 +5,11 @@
 //! shares the Dock's `tidal-glass` material with zero D3D11 overhead.
 
 use calc_core::CalcMode;
-use shell_core::i18n::calculator_strings_in;
+use shell_core::app_menus::{AppMenu, AppMenuRow};
+use shell_core::i18n::{calculator_strings_in, ui_strings};
 use shell_core::{DockTheme, Language, ScreenRect};
 
+use crate::app_menus::Actions;
 use crate::glass_menu::{
     AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_menu,
 };
@@ -182,4 +184,319 @@ pub(crate) fn open_calc_menu(
         entries,
         GlassBackdropContext::default(),
     )
+}
+
+/// Deterministic command actions published to Mako's top Menu Bar (`Mako.AppMenu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalcMenuAction {
+    ExportHistory,
+    Close,
+    Undo,
+    Redo,
+    CopyResult,
+    CopyExpr,
+    Paste,
+    Clear,
+    ClearAll,
+    SetMode(CalcMode),
+    ConvertPlaceholder,
+    MathNotesPlaceholder,
+    ToggleHistory,
+    ToggleRpn,
+    ToggleThousands,
+    SetDecimalPlaces(Option<u8>),
+    Minimize,
+    ToggleAlwaysOnTop,
+    ShowShortcuts,
+    ShowAbout,
+}
+
+/// Snapshot of Calculator state used to build an up-to-date native `AppMenu`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CalcMenuState {
+    pub(crate) lang: Language,
+    pub(crate) mode: CalcMode,
+    pub(crate) convert_enabled: bool,
+    pub(crate) rpn_enabled: bool,
+    pub(crate) history_open: bool,
+    pub(crate) has_history: bool,
+    pub(crate) thousands_separator: bool,
+    pub(crate) decimal_places: Option<u8>,
+    pub(crate) always_on_top: bool,
+    pub(crate) modal_open: bool,
+}
+
+/// Builds Calculator's full File / Edit / View / Window / Help menu tree for Mako's Menu Bar.
+pub(crate) fn build_app_menus(
+    actions: &mut Actions<CalcMenuAction>,
+    state: CalcMenuState,
+) -> Vec<AppMenu> {
+    let t = calculator_strings_in(state.lang);
+    let ui = ui_strings(state.lang);
+    let free = !state.modal_open;
+
+    let file = vec![
+        actions
+            .row(t.menu_export_history, &CalcMenuAction::ExportHistory)
+            .enabled_if(free && state.has_history),
+        AppMenuRow::Separator,
+        actions
+            .row(ui.close_window, &CalcMenuAction::Close)
+            .shown_on("Ctrl+W"),
+    ];
+
+    let edit = vec![
+        actions
+            .row(ui.undo, &CalcMenuAction::Undo)
+            .shown_on("Ctrl+Z")
+            .enabled_if(free),
+        actions
+            .row(ui.redo, &CalcMenuAction::Redo)
+            .shown_on("Ctrl+Shift+Z")
+            .enabled_if(free),
+        AppMenuRow::Separator,
+        actions
+            .row(t.menu_copy_result, &CalcMenuAction::CopyResult)
+            .shown_on("Ctrl+C")
+            .enabled_if(free),
+        actions
+            .row(t.menu_copy_expr, &CalcMenuAction::CopyExpr)
+            .shown_on("Ctrl+Shift+C")
+            .enabled_if(free),
+        actions
+            .row(ui.paste, &CalcMenuAction::Paste)
+            .shown_on("Ctrl+V")
+            .enabled_if(free),
+        AppMenuRow::Separator,
+        actions
+            .row(t.menu_clear, &CalcMenuAction::Clear)
+            .shown_on("Esc")
+            .enabled_if(free),
+        actions
+            .row(t.menu_clear_all, &CalcMenuAction::ClearAll)
+            .shown_on("Alt+Esc")
+            .enabled_if(free),
+    ];
+
+    let mut decimal_rows = Vec::with_capacity(18);
+    decimal_rows.push(
+        actions
+            .row(t.decimal_auto, &CalcMenuAction::SetDecimalPlaces(None))
+            .checked_if(state.decimal_places.is_none())
+            .enabled_if(free),
+    );
+    decimal_rows.push(AppMenuRow::Separator);
+    for n in 0u8..=15 {
+        let label = n.to_string();
+        decimal_rows.push(
+            actions
+                .row(&label, &CalcMenuAction::SetDecimalPlaces(Some(n)))
+                .checked_if(state.decimal_places == Some(n))
+                .enabled_if(free),
+        );
+    }
+
+    let view = vec![
+        actions
+            .row(t.mode_basic, &CalcMenuAction::SetMode(CalcMode::Basic))
+            .shown_on("Ctrl+1")
+            .checked_if(state.mode == CalcMode::Basic && !state.convert_enabled)
+            .enabled_if(free),
+        actions
+            .row(
+                t.mode_scientific,
+                &CalcMenuAction::SetMode(CalcMode::Scientific),
+            )
+            .shown_on("Ctrl+2")
+            .checked_if(state.mode == CalcMode::Scientific && !state.convert_enabled)
+            .enabled_if(free),
+        actions
+            .row(
+                t.mode_programmer,
+                &CalcMenuAction::SetMode(CalcMode::Programmer),
+            )
+            .shown_on("Ctrl+3")
+            .checked_if(state.mode == CalcMode::Programmer)
+            .enabled_if(false),
+        AppMenuRow::Separator,
+        actions
+            .row(t.mode_convert, &CalcMenuAction::ConvertPlaceholder)
+            .shown_on("Ctrl+Alt+C")
+            .checked_if(state.convert_enabled)
+            .enabled_if(false),
+        actions
+            .row(t.mode_math_notes, &CalcMenuAction::MathNotesPlaceholder)
+            .shown_on("Ctrl+Alt+M")
+            .enabled_if(false),
+        AppMenuRow::Separator,
+        actions
+            .row(t.menu_show_history, &CalcMenuAction::ToggleHistory)
+            .shown_on("Ctrl+H")
+            .checked_if(state.history_open)
+            .enabled_if(free),
+        actions
+            .row(t.mode_rpn, &CalcMenuAction::ToggleRpn)
+            .shown_on("Ctrl+R")
+            .checked_if(state.rpn_enabled)
+            .enabled_if(free && state.mode != CalcMode::Programmer && !state.convert_enabled),
+        AppMenuRow::Separator,
+        actions
+            .row(t.menu_thousands, &CalcMenuAction::ToggleThousands)
+            .checked_if(state.thousands_separator)
+            .enabled_if(free),
+        AppMenuRow::Submenu {
+            label: t.menu_decimal_places.to_string(),
+            rows: decimal_rows,
+        },
+    ];
+
+    let window = vec![
+        actions
+            .row(ui.minimize, &CalcMenuAction::Minimize)
+            .shown_on("Ctrl+M")
+            .enabled_if(free),
+        actions
+            .row(t.menu_always_on_top, &CalcMenuAction::ToggleAlwaysOnTop)
+            .shown_on("Ctrl+T")
+            .checked_if(state.always_on_top)
+            .enabled_if(free),
+    ];
+
+    let help = vec![
+        actions
+            .row(t.menu_shortcuts, &CalcMenuAction::ShowShortcuts)
+            .enabled_if(free),
+        actions
+            .row(t.about_calc, &CalcMenuAction::ShowAbout)
+            .enabled_if(free),
+    ];
+
+    vec![
+        AppMenu::new(ui.menu_file, file),
+        AppMenu::new(ui.menu_edit, edit),
+        AppMenu::new(ui.menu_view, view),
+        AppMenu::new(ui.menu_window, window),
+        AppMenu::new(ui.menu_help, help),
+    ]
+}
+
+/// Localized rows shown in the glass Keyboard Shortcuts info card.
+pub(crate) fn shortcut_card_lines(lang: Language) -> Vec<(String, String)> {
+    let t = calculator_strings_in(lang);
+    let ui = ui_strings(lang);
+    vec![
+        (t.mode_basic.to_string(), "Ctrl+1".to_string()),
+        (t.mode_scientific.to_string(), "Ctrl+2".to_string()),
+        (t.shortcut_history.to_string(), "Ctrl+H".to_string()),
+        (t.shortcut_rpn.to_string(), "Ctrl+R".to_string()),
+        (t.menu_copy_result.to_string(), "Ctrl+C".to_string()),
+        (t.menu_copy_expr.to_string(), "Ctrl+Shift+C".to_string()),
+        (ui.paste.to_string(), "Ctrl+V".to_string()),
+        (ui.undo.to_string(), "Ctrl+Z".to_string()),
+        (t.tip_second.to_string(), "Shift".to_string()),
+        (t.tip_sqrt.to_string(), "Alt+V".to_string()),
+        (t.shortcut_always_on_top.to_string(), "Ctrl+T".to_string()),
+        (t.menu_clear.to_string(), "Esc".to_string()),
+        (t.shortcut_clear_all.to_string(), "Alt+Esc".to_string()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_menus::testing;
+
+    #[test]
+    fn app_menus_pass_soundness_and_reflect_state_in_all_6_languages() {
+        for lang in Language::ALL {
+            let mut actions = Actions::default();
+            let menus = build_app_menus(
+                &mut actions,
+                CalcMenuState {
+                    lang,
+                    mode: CalcMode::Scientific,
+                    convert_enabled: false,
+                    rpn_enabled: true,
+                    history_open: true,
+                    has_history: true,
+                    thousands_separator: true,
+                    decimal_places: Some(4),
+                    always_on_top: true,
+                    modal_open: false,
+                },
+            );
+            assert_eq!(menus.len(), 5);
+            testing::assert_sound(&menus);
+
+            let t = calculator_strings_in(lang);
+            assert!(testing::is_on(&menus, t.mode_scientific));
+            assert!(!testing::is_on(&menus, t.mode_basic));
+            assert!(!testing::can(&menus, t.mode_programmer));
+            assert!(!testing::can(&menus, t.mode_convert));
+            assert!(!testing::can(&menus, t.mode_math_notes));
+            assert!(testing::is_on(&menus, t.menu_show_history));
+            assert!(testing::is_on(&menus, t.mode_rpn));
+            assert!(testing::is_on(&menus, t.menu_thousands));
+            assert!(testing::is_on(&menus, t.menu_always_on_top));
+            assert!(testing::is_on(&menus, "4"));
+            assert!(!testing::is_on(&menus, t.decimal_auto));
+
+            let cmd_id = testing::command(&menus, t.mode_rpn);
+            assert_eq!(actions.get(cmd_id), Some(CalcMenuAction::ToggleRpn));
+            let dec_id = testing::command(&menus, "4");
+            assert_eq!(actions.get(dec_id), Some(CalcMenuAction::SetDecimalPlaces(Some(4))));
+        }
+    }
+
+    #[test]
+    fn app_menus_disable_interactive_rows_when_modal_is_open() {
+        let mut actions = Actions::default();
+        let menus = build_app_menus(
+            &mut actions,
+            CalcMenuState {
+                lang: Language::EnUs,
+                mode: CalcMode::Basic,
+                convert_enabled: false,
+                rpn_enabled: false,
+                history_open: false,
+                has_history: false,
+                thousands_separator: false,
+                decimal_places: None,
+                always_on_top: false,
+                modal_open: true,
+            },
+        );
+        let t = calculator_strings_in(Language::EnUs);
+        assert!(!testing::can(&menus, t.menu_export_history));
+        assert!(!testing::can(&menus, t.mode_scientific));
+        assert!(!testing::can(&menus, t.mode_rpn));
+        assert!(!testing::can(&menus, t.menu_show_history));
+        assert!(!testing::can(&menus, t.menu_shortcuts));
+        assert!(testing::is_on(&menus, t.decimal_auto));
+    }
+
+    #[test]
+    fn glass_mode_menu_reflects_rpn_checkmark() {
+        let entries = mode_menu_entries(Language::PtBr, CalcMode::Scientific, false, true);
+        let sci = entries
+            .iter()
+            .find_map(|e| match e {
+                GlassMenuEntry::Item { id: CMD_MODE_SCIENTIFIC, checked, enabled, .. } => {
+                    Some((*checked, *enabled))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(sci, (true, true));
+        let rpn = entries
+            .iter()
+            .find_map(|e| match e {
+                GlassMenuEntry::Item { id: CMD_TOGGLE_RPN, checked, enabled, .. } => {
+                    Some((*checked, *enabled))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rpn, (true, true));
+    }
 }

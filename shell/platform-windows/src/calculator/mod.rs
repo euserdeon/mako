@@ -22,21 +22,24 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::Clipboard;
 use mako_ui::{Canvas, TextCacheBudget, TextEngine, ThemeTokens};
+use shell_core::app_menus::AppMenu;
 use shell_core::i18n::calculator_strings_in;
 use shell_core::{Appearance, DockConfig, DockTheme, Language, ScreenRect};
 use shell_ipc::{CalculatorMessage, CalculatorMode};
 use shell_ports::SystemFonts;
 
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::file_dialog::pick_save_path;
 use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
+use crate::app_menus::Actions;
 use crate::app_window::{current_modifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::{all_monitors_metrics, monitor_metrics_at, pointer_monitor_metrics, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_fs::local_utc_offset_secs;
 use crate::finder_ipc::CalculatorIpcServer;
 use crate::glass_menu::GlassBackdropContext;
-use crate::glass_panels::show_confirm_dialog_styled;
+use crate::glass_panels::{show_confirm_dialog_styled, show_info_card_dialog};
 use crate::settings::{default_dock_config_path, dock_config_path};
 
 use self::layered_host::{
@@ -50,7 +53,8 @@ use self::layout::{
 use self::menus::{
     CMD_HIST_COPY_EXPR, CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_MODE_BASIC,
     CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY, CMD_TOGGLE_RPN,
-    history_context_entries, mode_menu_entries, open_calc_menu, overflow_menu_entries,
+    CalcMenuAction, CalcMenuState, build_app_menus, history_context_entries, mode_menu_entries,
+    open_calc_menu, overflow_menu_entries, shortcut_card_lines,
 };
 use self::scene::{CalcPalette, CalcScene, CalcView};
 
@@ -166,6 +170,9 @@ enum PendingModalKind {
     HistoryMenu { id: u64, anchor: (i32, i32) },
     ConfirmDeleteOne { id: u64 },
     ConfirmClearAll,
+    ExportHistory,
+    ShowShortcuts,
+    ShowAbout,
 }
 
 pub(crate) struct CalculatorApp {
@@ -204,6 +211,7 @@ pub(crate) struct CalculatorApp {
     display_scroll_px: f32,
     display_drag_start: Option<(f32, f32)>,
     pending_modal: Option<PendingAction>,
+    menu_actions: Actions<CalcMenuAction>,
     last_step: Option<Instant>,
     layout: CalcLayout,
     ipc_tx: Sender<CalculatorMessage>,
@@ -314,6 +322,7 @@ impl CalculatorApp {
             display_scroll_px: 0.0,
             display_drag_start: None,
             pending_modal: None,
+            menu_actions: Actions::default(),
             last_step: None,
             layout,
             ipc_tx,
@@ -784,6 +793,47 @@ impl CalculatorApp {
                     self.history_dirty_at = Some(Instant::now());
                     self.recompute_layout();
                 }
+            }
+            PendingModalKind::ExportHistory => {
+                if let Some(path) = pick_save_path(
+                    &[(t.export_filter_txt, "*.txt")],
+                    Some("txt"),
+                    Some("calculator-history.txt"),
+                ) {
+                    let mut out = String::new();
+                    for entry in self.engine.history.entries() {
+                        if let Some(res) = entry.full_result(self.lang, self.prefs.thousands_separator)
+                        {
+                            out.push_str(&entry.expr_plain);
+                            out.push_str(" = ");
+                            out.push_str(&res);
+                            out.push('\n');
+                        }
+                    }
+                    let _ = std::fs::write(path, out);
+                }
+            }
+            PendingModalKind::ShowShortcuts => {
+                show_info_card_dialog(
+                    mon,
+                    &theme,
+                    self.scale,
+                    t.shortcuts_title.to_string(),
+                    shortcut_card_lines(self.lang),
+                    self.lang,
+                    GlassBackdropContext::default(),
+                );
+            }
+            PendingModalKind::ShowAbout => {
+                show_info_card_dialog(
+                    mon,
+                    &theme,
+                    self.scale,
+                    t.about_calc.to_string(),
+                    vec![(t.app_name.to_string(), env!("CARGO_PKG_VERSION").to_string())],
+                    self.lang,
+                    GlassBackdropContext::default(),
+                );
             }
         }
 
@@ -1351,6 +1401,97 @@ impl CalcHostHandler for CalculatorApp {
         self.flush_history_if_due(true);
         if !self.prefs.history_open {
             self.release_sidebar_resources();
+        }
+    }
+
+    fn build_app_menus(&mut self) -> Vec<AppMenu> {
+        build_app_menus(
+            &mut self.menu_actions,
+            CalcMenuState {
+                lang: self.lang,
+                mode: self.engine.mode,
+                convert_enabled: self.prefs.convert_enabled,
+                rpn_enabled: self.engine.rpn_enabled,
+                history_open: self.prefs.history_open,
+                has_history: !self.engine.history.is_empty(),
+                thousands_separator: self.prefs.thousands_separator,
+                decimal_places: self.prefs.decimal_places,
+                always_on_top: self.prefs.always_on_top,
+                modal_open: self.modal_open,
+            },
+        )
+    }
+
+    fn on_menu_command(&mut self, id: u32, ctx: &mut CalcHostCtx<'_>) {
+        let Some(action) = self.menu_actions.get(id) else {
+            return;
+        };
+        match action {
+            CalcMenuAction::ExportHistory => {
+                if !self.engine.history.is_empty() {
+                    self.pending_modal = Some(PendingAction {
+                        kind: PendingModalKind::ExportHistory,
+                    });
+                    ctx.wake.wake();
+                }
+            }
+            CalcMenuAction::Close => {
+                self.flush_history_if_due(true);
+                self.save_prefs();
+                ctx.request_quit();
+            }
+            CalcMenuAction::Undo => {
+                if self.engine.undo() {
+                    ctx.request_full_redraw();
+                }
+            }
+            CalcMenuAction::Redo => {
+                if self.engine.redo() {
+                    ctx.request_full_redraw();
+                }
+            }
+            CalcMenuAction::CopyResult => self.copy_result(),
+            CalcMenuAction::CopyExpr => self.copy_expression(),
+            CalcMenuAction::Paste => self.paste_from_clipboard(ctx),
+            CalcMenuAction::Clear => self.trigger_key(BasicKey::Clear, ctx),
+            CalcMenuAction::ClearAll => {
+                self.engine.clear_all();
+                self.buttons.kick(BasicKey::Clear);
+                ctx.request_animation();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::SetMode(mode) => self.set_mode(mode, ctx),
+            CalcMenuAction::ConvertPlaceholder | CalcMenuAction::MathNotesPlaceholder => {}
+            CalcMenuAction::ToggleHistory => self.set_history_open(!self.prefs.history_open, ctx),
+            CalcMenuAction::ToggleRpn => self.toggle_rpn(ctx),
+            CalcMenuAction::ToggleThousands => {
+                self.prefs.thousands_separator = !self.prefs.thousands_separator;
+                self.save_prefs();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::SetDecimalPlaces(places) => {
+                self.prefs.decimal_places = places.map(|n| n.min(15));
+                self.save_prefs();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::Minimize => ctx.minimize(),
+            CalcMenuAction::ToggleAlwaysOnTop => {
+                self.prefs.always_on_top = !self.prefs.always_on_top;
+                ctx.set_always_on_top(self.prefs.always_on_top);
+                self.save_prefs();
+            }
+            CalcMenuAction::ShowShortcuts => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ShowShortcuts,
+                });
+                ctx.wake.wake();
+            }
+            CalcMenuAction::ShowAbout => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ShowAbout,
+                });
+                ctx.wake.wake();
+            }
         }
     }
 
