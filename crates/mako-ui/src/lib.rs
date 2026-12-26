@@ -43,6 +43,6 @@ pub use motion::{
     DampedSpring, MotionPreference, SmoothScroller, SpringSpec, spring_step, spring_substep,
 };
 pub use sdf::GlyphCache;
-pub use text::{FontFace, TextEngine, letter_curve};
+pub use text::{FontFace, TextCacheBudget, TextEngine, letter_curve};
 pub use tokens::{CornerRadius, ThemeTokens, ToolbarTokens, Typography};
 pub use typeface::ipanema;

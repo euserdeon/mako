@@ -328,6 +328,46 @@ fn quantize_half_px(size_px: f32) -> u16 {
     (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16
 }
 
+/// Cache capacity policy for [`TextEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextCacheBudget {
+    pub glyph_cache_max: usize,
+    pub glyph_cache_shrink: usize,
+    pub ascii_tables_max: usize,
+    pub cluster_cache_max: usize,
+    pub cluster_cache_shrink: usize,
+    pub allow_color_emoji_fallback: bool,
+}
+
+impl Default for TextCacheBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TextCacheBudget {
+    /// Default budget shared by Finder, Settings, Calendar, Notes, and Activity Monitor.
+    pub const DEFAULT: Self = Self {
+        glyph_cache_max: GLYPH_CACHE_MAX_ENTRIES,
+        glyph_cache_shrink: GLYPH_CACHE_SHRINK_CAP,
+        ascii_tables_max: ASCII_TABLES_MAX,
+        cluster_cache_max: CLUSTER_CACHE_MAX_ENTRIES,
+        cluster_cache_shrink: CLUSTER_CACHE_SHRINK_CAP,
+        allow_color_emoji_fallback: true,
+    };
+
+    /// Compact budget for lightweight utility apps such as Mako Calculator:
+    /// 12 ASCII tables, 256 non-ASCII glyphs, and zero color-emoji cluster cache / emoji fallback.
+    pub const COMPACT: Self = Self {
+        glyph_cache_max: 256,
+        glyph_cache_shrink: 64,
+        ascii_tables_max: 12,
+        cluster_cache_max: 0,
+        cluster_cache_shrink: 0,
+        allow_color_emoji_fallback: false,
+    };
+}
+
 /// Cached TrueType glyph rasterizer & layout helper.
 pub struct TextEngine {
     regular: OnceCell<Option<Arc<Font>>>,
@@ -337,6 +377,7 @@ pub struct TextEngine {
     bold_italic: OnceCell<Option<Arc<Font>>>,
     mono: OnceCell<Option<Arc<Font>>>,
     load_face: Option<LoadFontFace>,
+    budget: TextCacheBudget,
     ascii_tables: HashMap<AsciiTableKey, AsciiGlyphTable>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// The faces with their unusual letters, by `FontFaceSlot`, once one of these is asked for.
@@ -361,6 +402,10 @@ impl Default for TextEngine {
 
 impl TextEngine {
     pub fn from_system_fonts(fonts: &SystemFonts) -> Self {
+        Self::from_system_fonts_with_budget(fonts, TextCacheBudget::DEFAULT)
+    }
+
+    pub fn from_system_fonts_with_budget(fonts: &SystemFonts, budget: TextCacheBudget) -> Self {
         let mut gamma_lut = [0u8; 256];
         for (i, slot) in gamma_lut.iter_mut().enumerate() {
             let v = i as f32 / 255.0;
@@ -375,16 +420,38 @@ impl TextEngine {
             bold_italic: eager_cell(&fonts.bold_italic),
             mono: eager_cell(&fonts.mono),
             load_face: fonts.load_face,
+            budget,
             whole: Default::default(),
-            cache: HashMap::with_capacity(GLYPH_CACHE_INITIAL_CAP),
+            cache: HashMap::with_capacity(budget.glyph_cache_shrink.min(GLYPH_CACHE_INITIAL_CAP)),
             cluster_cache: HashMap::new(),
             makes_fallback: fonts.fallback,
             fallback: OnceCell::new(),
-            ascii_tables: HashMap::with_capacity(16),
+            ascii_tables: HashMap::with_capacity(budget.ascii_tables_max.min(16)),
             gamma_lut,
             strong: Vec::new(),
             cut: None,
         }
+    }
+
+    /// Drops cached rasterized glyph bitmaps while retaining parsed shared font handles.
+    pub fn clear_caches(&mut self) {
+        self.ascii_tables.clear();
+        self.ascii_tables.shrink_to_fit();
+        self.cache.clear();
+        self.cache.shrink_to_fit();
+        self.cluster_cache.clear();
+        self.cluster_cache.shrink_to_fit();
+        self.strong.clear();
+        self.strong.shrink_to_fit();
+    }
+
+    /// Current entry counts `(ascii_tables, non_ascii_glyphs, emoji_clusters)`.
+    pub fn cache_counts(&self) -> (usize, usize, usize) {
+        (
+            self.ascii_tables.len(),
+            self.cache.len(),
+            self.cluster_cache.len(),
+        )
     }
 
     fn resolve_slot(&self, slot: FontFaceSlot) -> Option<&Arc<Font>> {
@@ -479,6 +546,9 @@ impl TextEngine {
     /// Whether there is a drawing of `cluster` (a single character or an emoji sequence).
     pub fn can_draw_cluster(&self, cluster: TextCluster<'_>, face: FontFace) -> bool {
         if cluster.is_emoji {
+            if !self.budget.allow_color_emoji_fallback {
+                return false;
+            }
             return self
                 .fallback()
                 .is_some_and(|fallback| fallback.has_cluster(cluster.text));
@@ -519,6 +589,9 @@ impl TextEngine {
         size_px: f32,
         ink_argb: u32,
     ) -> Option<&CachedColorGlyph> {
+        if !self.budget.allow_color_emoji_fallback || self.budget.cluster_cache_max == 0 {
+            return None;
+        }
         let size_half_px = quantize_half_px(size_px);
         let ink_rgb = is_country_flag(cluster).then_some(ink_argb & 0x00FF_FFFF);
         let key = ClusterKey {
@@ -527,9 +600,9 @@ impl TextEngine {
             ink_rgb,
         };
         if !self.cluster_cache.contains_key(&key) {
-            if self.cluster_cache.len() >= CLUSTER_CACHE_MAX_ENTRIES {
+            if self.cluster_cache.len() >= self.budget.cluster_cache_max {
                 self.cluster_cache.clear();
-                self.cluster_cache.shrink_to(CLUSTER_CACHE_SHRINK_CAP);
+                self.cluster_cache.shrink_to(self.budget.cluster_cache_shrink);
             }
             let actual_px = (size_half_px as f32) * 0.5;
             let is_bold = matches!(
@@ -611,7 +684,9 @@ impl TextEngine {
     /// The table of `(face, size_half_px)`, which is there once a letter of it has been drawn.
     fn ascii_table(&mut self, face: FontFace, size_half_px: u16) -> &mut AsciiGlyphTable {
         let key = AsciiTableKey { face, size_half_px };
-        if self.ascii_tables.len() >= ASCII_TABLES_MAX && !self.ascii_tables.contains_key(&key) {
+        if self.ascii_tables.len() >= self.budget.ascii_tables_max.max(1)
+            && !self.ascii_tables.contains_key(&key)
+        {
             self.ascii_tables.clear();
         }
         self.ascii_tables.entry(key).or_insert_with(AsciiGlyphTable::new)
@@ -630,9 +705,9 @@ impl TextEngine {
         }
         let key = GlyphKey { face, ch, size_half_px };
         if !self.cache.contains_key(&key) {
-            if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES {
+            if self.cache.len() >= self.budget.glyph_cache_max.max(1) {
                 self.cache.clear();
-                self.cache.shrink_to(GLYPH_CACHE_SHRINK_CAP);
+                self.cache.shrink_to(self.budget.glyph_cache_shrink);
             }
             let drawn = self.rasterize(face, ch, size_half_px)?;
             self.cache.insert(key, drawn);
@@ -1436,5 +1511,38 @@ mod tests {
             pixels.contains(&0xFF_FFCC22),
             "expected color emoji pixel 0xFF_FFCC22 on canvas"
         );
+    }
+
+    #[test]
+    fn compact_budget_bounds_caches_skips_emoji_fallback_and_clears_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn make_fb() -> Option<Box<dyn GlyphFallback>> {
+            FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        let fonts = SystemFonts {
+            load_face: Some(|slot| Cow::Borrowed(crate::ipanema(slot).unwrap_or_default())),
+            fallback: Some(make_fb),
+            ..SystemFonts::default()
+        };
+        let mut engine = TextEngine::from_system_fonts_with_budget(&fonts, TextCacheBudget::COMPACT);
+        assert!(!engine.has_mono());
+        assert!(!engine.can_draw_cluster(
+            text_clusters("😀").next().unwrap(),
+            FontFace::Regular
+        ));
+        assert_eq!(FALLBACK_CALLS.load(Ordering::Relaxed), 0);
+
+        for i in 0..20 {
+            let _ = engine.measure_width("0123456789", FontFace::Regular, 14.0 + i as f32 * 2.0);
+        }
+        let (ascii, non_ascii, clusters) = engine.cache_counts();
+        assert!(ascii <= TextCacheBudget::COMPACT.ascii_tables_max);
+        assert!(non_ascii <= TextCacheBudget::COMPACT.glyph_cache_max);
+        assert_eq!(clusters, 0);
+
+        engine.clear_caches();
+        assert_eq!(engine.cache_counts(), (0, 0, 0));
     }
 }
