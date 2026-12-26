@@ -2,3 +2,5 @@
 
 #[allow(dead_code)]
 pub(crate) mod layered_host;
+#[allow(dead_code)]
+pub(crate) mod layout;
