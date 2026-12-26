@@ -9,6 +9,7 @@ use crate::expr::{
 };
 use crate::history::HistoryStore;
 use crate::prefs::CalcMode;
+use crate::programmer::ProgrammerState;
 
 /// Circular capacity for expression Undo / Redo snapshots.
 pub const MAX_UNDO_STEPS: usize = 32;
@@ -63,6 +64,7 @@ pub struct CalculatorEngine {
     rpn_editing: bool,
     rpn_lift_on_digit: bool,
     rng_state: u64,
+    pub programmer: ProgrammerState,
     pub history: HistoryStore,
 }
 
@@ -91,6 +93,7 @@ impl CalculatorEngine {
             rpn_editing: false,
             rpn_lift_on_digit: false,
             rng_state: 0xD1B5_4A32_D192_ED03,
+            programmer: ProgrammerState::new(),
             history: HistoryStore::default(),
         }
     }
