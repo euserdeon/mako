@@ -23,6 +23,8 @@ mod audio_device_watch;
 #[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
+mod calculator;
+#[cfg(windows)]
 mod sonari;
 #[cfg(windows)]
 mod space;
