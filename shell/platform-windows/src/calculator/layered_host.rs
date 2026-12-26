@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::{Canvas, RectF};
 use shell_core::ScreenRect;
+use shell_core::app_menus::{AppCommand, AppMenu};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
 };
@@ -43,15 +44,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect, WA_INACTIVE, WDA_NONE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INITMENU, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
+use crate::app_menus::Published;
 use crate::display_clock::display_period;
 use crate::dpi::{give_back_freed_memory, trim_process_working_set};
 use crate::gdi_dib::DibSurface;
@@ -371,6 +373,14 @@ pub(crate) trait CalcHostHandler {
     fn on_settings_changed(&mut self, ctx: &mut CalcHostCtx<'_>);
     fn on_close_requested(&mut self, ctx: &mut CalcHostCtx<'_>) -> bool;
     fn on_idle_release(&mut self);
+    fn build_app_menus(&mut self) -> Vec<AppMenu> {
+        Vec::new()
+    }
+    fn on_menu_command(&mut self, _id: u32, _ctx: &mut CalcHostCtx<'_>) {}
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn on_deadline(&mut self, _now: Instant, _ctx: &mut CalcHostCtx<'_>) {}
     fn hit_test_body(&self, x: f32, y: f32) -> CalcHitZone;
     fn cursor_for_body(&self, x: f32, y: f32) -> CalcCursor;
     fn step_animations(&mut self, now: Instant) -> bool;
@@ -391,6 +401,8 @@ struct HostState<H: CalcHostHandler> {
     request_quit: bool,
     start_anim: bool,
     idle: IdleMemoryPolicy,
+    /// Optional hidden Win32 menu published for Mako's top Menu Bar (`Mako.AppMenu`).
+    menus: Option<Published>,
     /// Anchor right edge X (screen px) when expanding leftward for the History sidebar.
     anchor_right_px: Option<i32>,
 }
@@ -596,6 +608,7 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         request_quit: false,
         start_anim: false,
         idle: IdleMemoryPolicy::new(now),
+        menus: Published::new(hwnd),
         anchor_right_px: None,
     });
     let state_ptr = (&mut *state) as *mut HostState<H>;
@@ -619,6 +632,12 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
 
     // Kick `on_wake` once so the IPC server starts with our live `CalcWakeHandle`.
     state.with_handler(|h, ctx| h.on_wake(ctx));
+    if let Some(menus) = state.menus.as_mut() {
+        let built = state.handler.build_app_menus();
+        if !built.is_empty() {
+            menus.show(built);
+        }
+    }
     state.present(true);
 
     let insert_after = if always_on_top {
@@ -687,10 +706,13 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         let wait_dur = if state.idle.animating {
             Some(display_period(state.body_screen_rect()))
         } else {
-            state
-                .idle
-                .next_deadline()
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            let host_dl = state.idle.next_deadline();
+            let handler_dl = state.handler.next_deadline();
+            match (host_dl, handler_dl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
         };
 
         if let (Some(dur), Some(timer_h)) = (wait_dur, timer) {
@@ -718,12 +740,16 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
                     DispatchMessageW(&msg);
                 }
             }
-            if woke == WAIT_OBJECT_0 && state.idle.animating && !state.idle.minimized {
+            if woke == WAIT_OBJECT_0 && !state.idle.minimized {
                 let tick_now = Instant::now();
-                let still = state.handler.step_animations(tick_now);
-                state.idle.set_animating(still, tick_now);
-                if still || state.needs_present {
-                    state.present(false);
+                if state.idle.animating {
+                    let still = state.handler.step_animations(tick_now);
+                    state.idle.set_animating(still, tick_now);
+                    if still || state.needs_present {
+                        state.present(false);
+                    }
+                } else {
+                    state.with_handler(|h, ctx| h.on_deadline(tick_now, ctx));
                 }
             }
         } else {
@@ -750,6 +776,7 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
+    state.menus = None;
     let _ = state.dib.take();
     Ok(())
 }
@@ -793,6 +820,23 @@ unsafe extern "system" fn calc_wnd_proc<H: CalcHostHandler + 'static>(
         }
         WM_APP_CALC_WAKE => {
             state.with_handler(|h, ctx| h.on_wake(ctx));
+            LRESULT(0)
+        }
+        WM_INITMENU if state.menus.as_ref().is_some_and(|m| m.is(wparam.0)) => {
+            if let Some(menus) = state.menus.as_mut() {
+                let built = state.handler.build_app_menus();
+                if !built.is_empty() {
+                    menus.show(built);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if lparam.0 == 0 && state.menus.is_some() => {
+            if let Some(AppCommand::Command(id)) =
+                state.menus.as_ref().and_then(|m| m.command(wparam.0))
+            {
+                state.with_handler(|h, ctx| h.on_menu_command(id, ctx));
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

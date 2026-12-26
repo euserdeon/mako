@@ -5,7 +5,9 @@
 //! crisp analytic SDF math/chrome glyphs, quantized auto-scaling display with 24 DIP left-edge
 //! fade mask, and on-demand `tidal-glass` floating History sidebar (`GlassKeep`).
 
-use calc_core::{BinaryOp, DecimalKind, DisplayState, HistoryBucket, HistoryEntry, NumberSeparators};
+use calc_core::{
+    AngleUnit, BinaryOp, DecimalKind, DisplayState, HistoryBucket, HistoryEntry, NumberSeparators,
+};
 use mako_chrome::{
     ChromeClipRect, ChromeThemeMode, TrafficLightPalette, TrafficLightRasterCache,
     WindowChromeState, render_traffic_lights,
@@ -14,13 +16,15 @@ use mako_ui::color::{adaptive_veil, mix_argb, with_alpha};
 use mako_ui::geom::RectF;
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::text::{FontFace, SpanDecoration, TextEngine};
+use mako_ui::widgets::tooltip::{draw_tooltip_with_alpha, measure_tooltip};
 use mako_ui::{Canvas, ClipRect, GlassKeep, ThemeTokens};
 use shell_core::i18n::{calculator_strings_in, ui_strings};
 use shell_core::{GlassProfile, Language, ScreenRect};
 
 use super::layered_host::{WINDOW_RADIUS_DIP, integrated_shadow_alpha};
 use super::layout::{
-    BasicKey, CalcHit, CalcLayout, DISPLAY_FADE_DIP, HistoryItemLayout, KeyRole, SIDEBAR_RADIUS_DIP,
+    BasicKey, CalcHit, CalcLayout, DISPLAY_FADE_DIP, HistoryItemLayout, KeyRole,
+    SIDEBAR_RADIUS_DIP, SciKey,
 };
 
 /// Quantized display sizes (DIPs) avoiding font glyph cache churn during rapid digit entry.
@@ -51,6 +55,11 @@ pub(crate) struct CalcPalette {
     pub(crate) utility_rest: u32,
     pub(crate) utility_hover: u32,
     pub(crate) utility_pressed: u32,
+    pub(crate) sci_rest: u32,
+    pub(crate) sci_hover: u32,
+    pub(crate) sci_pressed: u32,
+    pub(crate) sci_toggled: u32,
+    pub(crate) sci_toggled_rim: u32,
     pub(crate) op_rest: u32,
     pub(crate) op_hover: u32,
     pub(crate) op_pressed: u32,
@@ -89,6 +98,11 @@ impl CalcPalette {
                 utility_rest: 0xFF_5C5C60,
                 utility_hover: 0xFF_707075,
                 utility_pressed: 0xFF_8C8C92,
+                sci_rest: 0xFF_2A2A2D,
+                sci_hover: 0xFF_3A3A3F,
+                sci_pressed: 0xFF_505056,
+                sci_toggled: 0xFF_636368,
+                sci_toggled_rim: 0x40_FFFFFF,
                 op_rest: 0xFF_FF9F0A,
                 op_hover: 0xFF_FFB340,
                 op_pressed: 0xFF_FFD180,
@@ -124,6 +138,11 @@ impl CalcPalette {
                 utility_rest: 0xFF_D6D6DC,
                 utility_hover: 0xFF_C8C8D0,
                 utility_pressed: 0xFF_B4B4BE,
+                sci_rest: 0xFF_E6E6EC,
+                sci_hover: 0xFF_D8D8E0,
+                sci_pressed: 0xFF_C4C4CE,
+                sci_toggled: 0xFF_B8B8C2,
+                sci_toggled_rim: 0x30_000000,
                 op_rest: 0xFF_FF9500,
                 op_hover: 0xFF_FFA726,
                 op_pressed: 0xFF_D97E00,
@@ -151,6 +170,12 @@ pub(crate) struct CalcView<'a> {
     pub(crate) display: &'a DisplayState,
     pub(crate) clear_is_ac: bool,
     pub(crate) pending_op: Option<BinaryOp>,
+    pub(crate) angle_unit: AngleUnit,
+    pub(crate) second_layer: bool,
+    pub(crate) has_memory: bool,
+    pub(crate) rpn_z: Option<&'a str>,
+    pub(crate) rpn_y: Option<&'a str>,
+    pub(crate) tooltip: Option<(RectF, &'a str)>,
     pub(crate) focused_window: bool,
     pub(crate) modal_open: bool,
     pub(crate) hovered: Option<CalcHit>,
@@ -247,6 +272,13 @@ impl CalcScene {
             self.draw_header_controls(&mut sub, view, palette, ox, oy);
             // Outer specular hairline wrapping the squircle body.
             sub.stroke_rounded_rect_specular(body, body_r, palette.spec_top, palette.spec_bottom);
+            if let Some((anchor_local, tip_label)) = view.tooltip {
+                let anchor = shift_rect(anchor_local, ox, oy);
+                let (tw, th) = measure_tooltip(text, tip_label, s);
+                let tx = (anchor.center_x() - tw * 0.5).clamp(body.x + 6.0 * s, (body.right() - tw - 6.0 * s).max(body.x + 6.0 * s));
+                let ty = (anchor.y - th - 5.0 * s).max(body.y + 6.0 * s);
+                draw_tooltip_with_alpha(&mut sub, text, RectF::new(tx, ty, tw, th), tip_label, view.tokens, s, 1.0);
+            }
         }
     }
 
@@ -324,8 +356,32 @@ impl CalcScene {
         let s = layout.scale;
         let str_tbl = calculator_strings_in(view.lang);
 
+        // RPN stack upper registers (`Z`, `Y`) when RPN mode is active.
+        if let (Some(zr), Some(z_text)) = (layout.rpn_z_rect, view.rpn_z) {
+            text.draw_text_right(
+                canvas,
+                z_text,
+                shift_rect(zr, ox, oy),
+                FontFace::Regular,
+                (12.0 * s).round(),
+                with_alpha(palette.text_secondary, 0.72),
+            );
+        }
+        if let (Some(yr), Some(y_text)) = (layout.rpn_y_rect, view.rpn_y) {
+            text.draw_text_right(
+                canvas,
+                y_text,
+                shift_rect(yr, ox, oy),
+                FontFace::Regular,
+                (14.0 * s).round(),
+                palette.text_secondary,
+            );
+        }
+
         // Secondary muted expression above the result (e.g. "200+15%").
-        if let Some(sec) = &view.display.secondary {
+        if !layout.rpn_enabled
+            && let Some(sec) = &view.display.secondary
+        {
             let sec_rect = shift_rect(layout.secondary_display, ox, oy);
             let sec_px = (15.0 * s).round();
             text.draw_text_right(
@@ -335,6 +391,48 @@ impl CalcScene {
                 FontFace::Regular,
                 sec_px,
                 palette.text_secondary,
+            );
+        }
+
+        // Subtle `"Rad"` badge at bottom-left of display when in Radian mode (`final.mp4`).
+        if view.angle_unit == AngleUnit::Rad
+            && let Some(br) = layout.angle_badge_rect
+        {
+            text.draw_text_in_rect(
+                canvas,
+                str_tbl.label_rad,
+                shift_rect(br, ox, oy),
+                FontFace::Semibold,
+                (11.5 * s).round(),
+                palette.text_secondary,
+            );
+        }
+
+        // Compact RPN pills (`x↔y`, `R↓`, `Drop`).
+        for &(pill, pill_local) in &layout.rpn_pills {
+            let pr = shift_rect(pill_local, ox, oy);
+            let hit = CalcHit::RpnPill(pill);
+            let bg = if view.pressed == Some(hit) {
+                palette.header_btn_pressed
+            } else if view.hovered == Some(hit) {
+                palette.header_btn_hover
+            } else {
+                palette.header_btn_rest
+            };
+            canvas.fill_rounded_rect(pr, pr.height * 0.5, bg);
+            canvas.stroke_rounded_rect_specular(
+                pr,
+                pr.height * 0.5,
+                palette.header_btn_border,
+                with_alpha(palette.header_btn_border, 0.35),
+            );
+            text.draw_text_centered(
+                canvas,
+                pill.label(view.lang),
+                pr,
+                FontFace::Semibold,
+                (10.5 * s).round(),
+                palette.text_primary,
             );
         }
 
@@ -427,6 +525,134 @@ impl CalcScene {
         let sep = NumberSeparators::for_language(view.lang);
         let dec_str = sep.decimal.encode_utf8(&mut self.decimal_buf);
 
+        if !view.layout.sci_keys.is_empty() {
+            for k in &view.layout.sci_keys {
+                let rect = shift_rect(k.rect, ox, oy);
+                if !canvas.is_visible(rect) {
+                    continue;
+                }
+                let hit = CalcHit::SciKey(k.key);
+                let hover_a = if view.hovered == Some(hit) { 1.0 } else { 0.0 };
+                let press_a = if view.pressed == Some(hit) { 1.0 } else { 0.0 };
+                let is_toggled = (k.key == SciKey::Second && view.second_layer)
+                    || (k.key == SciKey::MemRecall && view.has_memory);
+                let is_pending = match k.key {
+                    SciKey::Basic(bk) => bk.binary_op().is_some_and(|op| view.pending_op == Some(op)),
+                    _ => false,
+                };
+                let is_focused = view.kb_focus == Some(hit);
+
+                let (bg, fg) = match k.key.role() {
+                    KeyRole::Digit => {
+                        let base = mix_argb(palette.digit_rest, palette.digit_hover, hover_a);
+                        (mix_argb(base, palette.digit_pressed, press_a), palette.text_primary)
+                    }
+                    KeyRole::Utility => {
+                        let base = mix_argb(palette.utility_rest, palette.utility_hover, hover_a);
+                        (mix_argb(base, palette.utility_pressed, press_a), palette.text_primary)
+                    }
+                    KeyRole::Scientific if is_toggled => {
+                        let base = mix_argb(palette.sci_toggled, palette.sci_hover, hover_a * 0.3);
+                        (mix_argb(base, palette.sci_pressed, press_a), palette.text_primary)
+                    }
+                    KeyRole::Scientific => {
+                        let base = mix_argb(palette.sci_rest, palette.sci_hover, hover_a);
+                        (mix_argb(base, palette.sci_pressed, press_a), palette.text_primary)
+                    }
+                    KeyRole::Operator if is_pending && view.focused_window => {
+                        (palette.op_selected_bg, palette.op_selected_fg)
+                    }
+                    KeyRole::Operator => {
+                        let rest = if view.focused_window {
+                            palette.op_rest
+                        } else {
+                            palette.op_unfocused
+                        };
+                        let base = mix_argb(rest, palette.op_hover, hover_a);
+                        (mix_argb(base, palette.op_pressed, press_a), palette.text_on_op)
+                    }
+                };
+
+                if !palette.dark && k.key.role() == KeyRole::Digit {
+                    canvas.draw_rounded_shadow(rect, k.radius, 1.5 * s, 0.8 * s, 0x18_000000);
+                }
+                canvas.fill_rounded_rect(rect, k.radius, bg);
+                if is_toggled {
+                    canvas.stroke_rounded_rect_specular(
+                        rect,
+                        k.radius,
+                        palette.sci_toggled_rim,
+                        with_alpha(palette.sci_toggled_rim, 0.5),
+                    );
+                } else if !palette.dark && k.key.role() == KeyRole::Digit {
+                    canvas.stroke_rounded_rect_specular(
+                        rect,
+                        k.radius,
+                        palette.digit_border,
+                        palette.digit_border,
+                    );
+                }
+                if is_focused {
+                    canvas.focus_ring(rect, k.radius, with_alpha(palette.focus_ring, 0.85), s);
+                }
+                match k.key {
+                    SciKey::Basic(bk) => {
+                        draw_basic_key_glyph(
+                            canvas,
+                            text,
+                            bk,
+                            rect,
+                            s,
+                            fg,
+                            view.clear_is_ac,
+                            dec_str,
+                            view.layout.rpn_enabled,
+                        );
+                    }
+                    SciKey::LnOrLogY if view.second_layer => {
+                        let base_sz = (13.0 * s).round();
+                        let sub_sz = (9.5 * s).round();
+                        let base_w = text.measure_width("log", FontFace::Regular, base_sz);
+                        let sub_w = text.measure_width("y", FontFace::Regular, sub_sz);
+                        let start_x = rect.center_x() - (base_w + sub_w) * 0.5;
+                        let baseline_y = rect.center_y() + base_sz * BASELINE_RATIO;
+                        let adv = text.draw_decorated_span(
+                            canvas,
+                            "log",
+                            start_x,
+                            baseline_y,
+                            FontFace::Regular,
+                            base_sz,
+                            fg,
+                            SpanDecoration::default(),
+                        );
+                        let _ = text.draw_decorated_span(
+                            canvas,
+                            "y",
+                            start_x + adv,
+                            baseline_y + base_sz * 0.22,
+                            FontFace::Regular,
+                            sub_sz,
+                            fg,
+                            SpanDecoration::default(),
+                        );
+                    }
+                    other => {
+                        let lbl = other.label(view.second_layer, view.angle_unit, view.lang);
+                        let sz = if lbl.chars().count() >= 5 {
+                            (11.5 * s).round()
+                        } else if lbl.chars().count() >= 4 {
+                            (12.5 * s).round()
+                        } else {
+                            (14.0 * s).round()
+                        };
+                        text.draw_text_centered(canvas, lbl, rect, FontFace::Regular, sz, fg);
+                    }
+                }
+            }
+            return;
+        }
+
         for k in &view.layout.keys {
             let rect = shift_rect(k.rect, ox, oy);
             if !canvas.is_visible(rect) {
@@ -445,6 +671,10 @@ impl CalcScene {
                 KeyRole::Utility => {
                     let base = mix_argb(palette.utility_rest, palette.utility_hover, hover_a);
                     (mix_argb(base, palette.utility_pressed, press_a), palette.text_primary)
+                }
+                KeyRole::Scientific => {
+                    let base = mix_argb(palette.sci_rest, palette.sci_hover, hover_a);
+                    (mix_argb(base, palette.sci_pressed, press_a), palette.text_primary)
                 }
                 KeyRole::Operator if is_pending && view.focused_window => {
                     (palette.op_selected_bg, palette.op_selected_fg)
@@ -477,60 +707,17 @@ impl CalcScene {
             }
 
             // Crisp analytic SDF icons for Backspace, ±, ÷, ×, −, +, =; tabular text for digits/AC/C/%.
-            let cx = rect.center_x();
-            let cy = rect.center_y();
-            match k.key {
-                BasicKey::Backspace => draw_backspace_icon(canvas, cx, cy, s, fg),
-                BasicKey::Negate => draw_plus_minus_icon(canvas, cx, cy, s, fg),
-                BasicKey::Divide => draw_divide_icon(canvas, cx, cy, s, fg),
-                BasicKey::Multiply => draw_multiply_icon(canvas, cx, cy, s, fg),
-                BasicKey::Subtract => draw_minus_icon(canvas, cx, cy, s, fg),
-                BasicKey::Add => draw_plus_icon(canvas, cx, cy, s, fg),
-                BasicKey::Equals => draw_equals_icon(canvas, cx, cy, s, fg),
-                BasicKey::Clear => {
-                    let label = if view.clear_is_ac { "AC" } else { "C" };
-                    text.draw_text_centered(
-                        canvas,
-                        label,
-                        rect,
-                        FontFace::Regular,
-                        (18.0 * s).round(),
-                        fg,
-                    );
-                }
-                BasicKey::Percent => {
-                    text.draw_text_centered(
-                        canvas,
-                        "%",
-                        rect,
-                        FontFace::Regular,
-                        (19.0 * s).round(),
-                        fg,
-                    );
-                }
-                BasicKey::Decimal => {
-                    text.draw_text_centered(
-                        canvas,
-                        dec_str,
-                        rect,
-                        FontFace::Regular,
-                        (24.0 * s).round(),
-                        fg,
-                    );
-                }
-                BasicKey::Digit(d) => {
-                    let buf = [b'0' + d];
-                    let digit_str = std::str::from_utf8(&buf).unwrap_or("0");
-                    text.draw_text_centered(
-                        canvas,
-                        digit_str,
-                        rect,
-                        FontFace::Regular,
-                        (22.0 * s).round(),
-                        fg,
-                    );
-                }
-            }
+            draw_basic_key_glyph(
+                canvas,
+                text,
+                k.key,
+                rect,
+                s,
+                fg,
+                view.clear_is_ac,
+                dec_str,
+                view.layout.rpn_enabled,
+            );
         }
     }
 
@@ -896,6 +1083,56 @@ fn over_premul(src: u32, dst: u32) -> u32 {
     let g = ((src >> 8) & 0xFF) + ((dst >> 8) & 0xFF) * inv_a / 255;
     let b = (src & 0xFF) + (dst & 0xFF) * inv_a / 255;
     (a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_basic_key_glyph(
+    canvas: &mut Canvas<'_>,
+    text: &mut TextEngine,
+    key: BasicKey,
+    rect: RectF,
+    s: f32,
+    fg: u32,
+    clear_is_ac: bool,
+    dec_str: &str,
+    rpn_enabled: bool,
+) {
+    let cx = rect.center_x();
+    let cy = rect.center_y();
+    match key {
+        BasicKey::Backspace => draw_backspace_icon(canvas, cx, cy, s, fg),
+        BasicKey::Negate => draw_plus_minus_icon(canvas, cx, cy, s, fg),
+        BasicKey::Divide => draw_divide_icon(canvas, cx, cy, s, fg),
+        BasicKey::Multiply => draw_multiply_icon(canvas, cx, cy, s, fg),
+        BasicKey::Subtract => draw_minus_icon(canvas, cx, cy, s, fg),
+        BasicKey::Add => draw_plus_icon(canvas, cx, cy, s, fg),
+        BasicKey::Equals if rpn_enabled => {
+            text.draw_text_centered(
+                canvas,
+                "Enter",
+                rect,
+                FontFace::Semibold,
+                (11.5 * s).round(),
+                fg,
+            );
+        }
+        BasicKey::Equals => draw_equals_icon(canvas, cx, cy, s, fg),
+        BasicKey::Clear => {
+            let label = if clear_is_ac { "AC" } else { "C" };
+            text.draw_text_centered(canvas, label, rect, FontFace::Regular, (18.0 * s).round(), fg);
+        }
+        BasicKey::Percent => {
+            text.draw_text_centered(canvas, "%", rect, FontFace::Regular, (19.0 * s).round(), fg);
+        }
+        BasicKey::Decimal => {
+            text.draw_text_centered(canvas, dec_str, rect, FontFace::Regular, (24.0 * s).round(), fg);
+        }
+        BasicKey::Digit(d) => {
+            let buf = [b'0' + d];
+            let digit_str = std::str::from_utf8(&buf).unwrap_or("0");
+            text.draw_text_centered(canvas, digit_str, rect, FontFace::Regular, (22.0 * s).round(), fg);
+        }
+    }
 }
 
 fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {

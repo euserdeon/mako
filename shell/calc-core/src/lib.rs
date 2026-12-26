@@ -13,7 +13,7 @@ pub use decimal::{
     AngleUnit, CalcDecimal, DecimalKind, FormatOptions, MAX_EXP, MAX_SIG_DIGITS, MIN_EXP,
     NumberSeparators, group_integer_digits,
 };
-pub use engine::{CalculatorEngine, DisplayState, MAX_UNDO_STEPS};
+pub use engine::{CalculatorEngine, DisplayState, MAX_UNDO_STEPS, RPN_STACK_DEPTH};
 pub use expr::{
     BinaryOp, ConstKind, DisplaySpan, EvalOutcome, ExprBuf, FnLabels, MAX_TOKENS, PostfixOp, Token,
     UnaryFn,

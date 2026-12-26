@@ -284,7 +284,7 @@ fn is_shortcut(text: &str) -> bool {
     ["Ctrl", "Shift", "Alt", "Win"]
         .iter()
         .any(|key| text.starts_with(key) && text.contains('+'))
-        || text == "Del"
+        || matches!(text, "Del" | "Esc" | "Shift")
 }
 
 /// Whether the text that starts after `before` goes to a log or to Windows: the call it is in

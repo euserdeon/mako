@@ -1,15 +1,30 @@
 //! DIP-space geometry, pixel snapping, hit-testing, header relocation, and Tab order
 //! for Mako Calculator (Basic 4×5 + floating History sidebar).
 
-use calc_core::{BinaryOp, HistoryBucket, HistoryEntry};
+use calc_core::{AngleUnit, BinaryOp, HistoryBucket, HistoryEntry};
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout, WindowCapabilities};
 use mako_ui::geom::{RectF, snap_rect};
 use shell_core::Language;
+use shell_core::i18n::calculator_strings_in;
 
 /// Outer body width of the Basic calculator (DIPs): `12 + 4×46 + 3×8 + 12 = 232`.
 pub(crate) const BASIC_WIDTH_DIP: f32 = 232.0;
 /// Outer body height of the Basic calculator (DIPs).
 pub(crate) const BASIC_HEIGHT_DIP: f32 = 378.0;
+/// Outer body width of the Scientific 10×5 calculator (DIPs): `12 + 10×50 + 9×7 + 5 + 12 = 592`.
+pub(crate) const SCI_WIDTH_DIP: f32 = 592.0;
+/// Scientific capsule key width (DIPs).
+pub(crate) const SCI_KEY_W_DIP: f32 = 50.0;
+/// Scientific capsule key height (DIPs).
+pub(crate) const SCI_KEY_H_DIP: f32 = 44.0;
+/// Gap between adjacent Scientific keys (DIPs).
+pub(crate) const SCI_KEY_GAP_DIP: f32 = 7.0;
+/// Extra visual gap separating cols 0–5 (scientific) and cols 6–9 (basic) (DIPs).
+pub(crate) const SCI_GROUP_GAP_DIP: f32 = 5.0;
+/// Full capsule corner radius for Scientific keys (DIPs).
+pub(crate) const SCI_KEY_RADIUS_DIP: f32 = 22.0;
+/// Extra window height added when RPN stack mode (`Z / Y / X` + 3 pills) is active (DIPs).
+pub(crate) const RPN_EXTRA_H_DIP: f32 = 46.0;
 /// Horizontal padding around the keypad and display (DIPs).
 pub(crate) const PAD_DIP: f32 = 12.0;
 /// Basic circular key diameter (DIPs).
@@ -38,12 +53,175 @@ pub(crate) const DISPLAY_FADE_DIP: f32 = 24.0;
 const OVERFLOW_VISIBLE_THRESHOLD: f32 = 0.08;
 const OVERFLOW_MAX_THRESHOLD: f32 = 0.42;
 
-/// Visual role of a key in the Basic 4×5 grid.
+/// Visual role of a key in the Basic 4×5 or Scientific 10×5 grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyRole {
     Utility,
     Digit,
     Operator,
+    Scientific,
+}
+
+/// Compact RPN stack manipulation pills rendered above the keypad when RPN is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RpnPill {
+    SwapXY,
+    RollDown,
+    Drop,
+}
+
+impl RpnPill {
+    pub(crate) const ALL: [Self; 3] = [Self::SwapXY, Self::RollDown, Self::Drop];
+
+    pub(crate) fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::SwapXY => "x↔y",
+            Self::RollDown => "R↓",
+            Self::Drop => calculator_strings_in(lang).rpn_drop,
+        }
+    }
+}
+
+/// Logical key identity covering every cell in the Scientific 10×5 grid (`final.mp4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SciKey {
+    LParen,
+    RParen,
+    MemClear,
+    MemAdd,
+    MemSub,
+    MemRecall,
+    Second,
+    Square,
+    Cube,
+    Pow,
+    ExpOrPowY,
+    Pow10OrPow2,
+    Reciprocal,
+    Sqrt,
+    Cbrt,
+    YRoot,
+    LnOrLogY,
+    Log10OrLog2,
+    Factorial,
+    Sin,
+    Cos,
+    Tan,
+    ConstE,
+    Ee,
+    Rand,
+    Sinh,
+    Cosh,
+    Tanh,
+    ConstPi,
+    AngleToggle,
+    Basic(BasicKey),
+}
+
+impl SciKey {
+    pub(crate) const fn role(self) -> KeyRole {
+        match self {
+            Self::Basic(b) => b.role(),
+            _ => KeyRole::Scientific,
+        }
+    }
+
+    /// Returns the localized display label matching `final.mp4` (`sen`/`sin`, `tg`/`tan`, `2nd`).
+    pub(crate) fn label(self, second: bool, angle: AngleUnit, lang: Language) -> &'static str {
+        let t = calculator_strings_in(lang);
+        match self {
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::MemClear => "mc",
+            Self::MemAdd => "m+",
+            Self::MemSub => "m-",
+            Self::MemRecall => "mr",
+            Self::Second => "2nd",
+            Self::Square => "x²",
+            Self::Cube => "x³",
+            Self::Pow => "xʸ",
+            Self::ExpOrPowY => if second { "yˣ" } else { "eˣ" },
+            Self::Pow10OrPow2 => if second { "2ˣ" } else { "10ˣ" },
+            Self::Reciprocal => "¹/x",
+            Self::Sqrt => "²√x",
+            Self::Cbrt => "³√x",
+            Self::YRoot => "ʸ√x",
+            Self::LnOrLogY => if second { "logy" } else { "ln" },
+            Self::Log10OrLog2 => if second { "log₂" } else { "log₁₀" },
+            Self::Factorial => "x!",
+            Self::Sin => if second { t.fn_asin } else { t.fn_sin },
+            Self::Cos => if second { t.fn_acos } else { t.fn_cos },
+            Self::Tan => if second { t.fn_atan } else { t.fn_tan },
+            Self::ConstE => "e",
+            Self::Ee => "EE",
+            Self::Rand => t.label_rand,
+            Self::Sinh => if second { t.fn_asinh } else { t.fn_sinh },
+            Self::Cosh => if second { t.fn_acosh } else { t.fn_cosh },
+            Self::Tanh => if second { t.fn_atanh } else { t.fn_tanh },
+            Self::ConstPi => "π",
+            Self::AngleToggle => match angle {
+                AngleUnit::Deg => t.label_rad,
+                AngleUnit::Rad => t.label_deg,
+            },
+            Self::Basic(_) => "",
+        }
+    }
+
+    /// Returns the localized tooltip description for Scientific keys (shown after 450 ms hover).
+    pub(crate) fn tooltip(self, second: bool, lang: Language) -> Option<&'static str> {
+        let t = calculator_strings_in(lang);
+        match self {
+            Self::MemClear => Some(t.tip_mc),
+            Self::MemAdd => Some(t.tip_m_plus),
+            Self::MemSub => Some(t.tip_m_minus),
+            Self::MemRecall => Some(t.tip_mr),
+            Self::Second => Some(t.tip_second),
+            Self::Square => Some(t.tip_square),
+            Self::Cube => Some(t.tip_cube),
+            Self::Pow => Some(t.tip_pow),
+            Self::ExpOrPowY => Some(if second { t.tip_pow } else { t.tip_exp }),
+            Self::Pow10OrPow2 => Some(if second { t.tip_pow2 } else { t.tip_pow10 }),
+            Self::Reciprocal => Some(t.tip_reciprocal),
+            Self::Sqrt => Some(t.tip_sqrt),
+            Self::Cbrt => Some(t.tip_cbrt),
+            Self::YRoot => Some(t.tip_yroot),
+            Self::LnOrLogY => Some(if second { t.tip_log_y } else { t.tip_ln }),
+            Self::Log10OrLog2 => Some(if second { t.tip_log2 } else { t.tip_log10 }),
+            Self::Factorial => Some(t.tip_factorial),
+            Self::Ee => Some(t.tip_ee),
+            Self::Rand => Some(t.tip_rand),
+            Self::AngleToggle => Some(t.tip_angle),
+            _ => None,
+        }
+    }
+
+    pub(crate) const GRID: [[Self; 10]; 5] = [
+        [
+            Self::LParen, Self::RParen, Self::MemClear, Self::MemAdd, Self::MemSub,
+            Self::MemRecall, Self::Basic(BasicKey::Backspace), Self::Basic(BasicKey::Clear),
+            Self::Basic(BasicKey::Percent), Self::Basic(BasicKey::Divide),
+        ],
+        [
+            Self::Second, Self::Square, Self::Cube, Self::Pow, Self::ExpOrPowY,
+            Self::Pow10OrPow2, Self::Basic(BasicKey::Digit(7)), Self::Basic(BasicKey::Digit(8)),
+            Self::Basic(BasicKey::Digit(9)), Self::Basic(BasicKey::Multiply),
+        ],
+        [
+            Self::Reciprocal, Self::Sqrt, Self::Cbrt, Self::YRoot, Self::LnOrLogY,
+            Self::Log10OrLog2, Self::Basic(BasicKey::Digit(4)), Self::Basic(BasicKey::Digit(5)),
+            Self::Basic(BasicKey::Digit(6)), Self::Basic(BasicKey::Subtract),
+        ],
+        [
+            Self::Factorial, Self::Sin, Self::Cos, Self::Tan, Self::ConstE,
+            Self::Ee, Self::Basic(BasicKey::Digit(1)), Self::Basic(BasicKey::Digit(2)),
+            Self::Basic(BasicKey::Digit(3)), Self::Basic(BasicKey::Add),
+        ],
+        [
+            Self::Rand, Self::Sinh, Self::Cosh, Self::Tanh, Self::ConstPi,
+            Self::AngleToggle, Self::Basic(BasicKey::Negate), Self::Basic(BasicKey::Digit(0)),
+            Self::Basic(BasicKey::Decimal), Self::Basic(BasicKey::Equals),
+        ],
+    ];
 }
 
 /// Logical key identity in the Basic 4×5 grid.
@@ -63,6 +241,7 @@ pub(crate) enum BasicKey {
 }
 
 impl BasicKey {
+    #[allow(dead_code)]
     pub(crate) const fn role(self) -> KeyRole {
         match self {
             Self::Backspace | Self::Clear | Self::Percent => KeyRole::Utility,
@@ -104,8 +283,18 @@ pub(crate) enum CalcHit {
     Overflow,
     ModeButton,
     Key(BasicKey),
+    SciKey(SciKey),
+    RpnPill(RpnPill),
     Display,
     HistoryRow(u64),
+}
+
+/// One placed Scientific capsule button in physical body-local pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SciKeyRect {
+    pub(crate) key: SciKey,
+    pub(crate) rect: RectF,
+    pub(crate) radius: f32,
 }
 
 /// One placed keypad button in physical body-local pixels.
@@ -151,11 +340,18 @@ pub(crate) struct CalcLayout {
     pub(crate) mode_btn: RectF,
     pub(crate) secondary_display: RectF,
     pub(crate) primary_display: RectF,
+    pub(crate) angle_badge_rect: Option<RectF>,
+    pub(crate) rpn_z_rect: Option<RectF>,
+    pub(crate) rpn_y_rect: Option<RectF>,
+    pub(crate) rpn_pills: Vec<(RpnPill, RectF)>,
     pub(crate) keys: [KeyRect; 20],
+    pub(crate) sci_keys: Vec<SciKeyRect>,
+    pub(crate) rpn_enabled: bool,
 }
 
 impl CalcLayout {
-    /// Builds snapped geometry for the given animation progress `sidebar_t` (`0..=1`).
+    /// Builds snapped geometry for Basic mode (`sci_mode_t = 0.0`, `rpn_enabled = false`).
+    #[cfg(test)]
     pub(crate) fn compute(
         scale: f32,
         sidebar_t: f32,
@@ -165,10 +361,40 @@ impl CalcLayout {
         history_scroll_px: f32,
         lang: Language,
     ) -> Self {
+        Self::compute_mode(
+            scale,
+            sidebar_t,
+            0.0,
+            false,
+            entries,
+            now_unix_s,
+            utc_offset_secs,
+            history_scroll_px,
+            lang,
+        )
+    }
+
+    /// Builds snapped geometry supporting continuous Basic ↔ Scientific morph (`sci_mode_t`)
+    /// and the optional `+46 DIP` RPN stack overlay (`Z / Y / X` + 3 pills).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_mode(
+        scale: f32,
+        sidebar_t: f32,
+        sci_mode_t: f32,
+        rpn_enabled: bool,
+        entries: &[HistoryEntry],
+        now_unix_s: i64,
+        utc_offset_secs: i32,
+        history_scroll_px: f32,
+        lang: Language,
+    ) -> Self {
         let _ = lang;
         let t = sidebar_t.clamp(0.0, 1.0);
-        let body_w_dip = BASIC_WIDTH_DIP + SIDEBAR_SPAN_DIP * t;
-        let body_h_dip = BASIC_HEIGHT_DIP;
+        let mt = sci_mode_t.clamp(0.0, 1.0);
+        let pane_w_dip = BASIC_WIDTH_DIP + (SCI_WIDTH_DIP - BASIC_WIDTH_DIP) * mt;
+        let body_w_dip = pane_w_dip + SIDEBAR_SPAN_DIP * t;
+        let rpn_extra = if rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+        let body_h_dip = BASIC_HEIGHT_DIP + rpn_extra;
         let bw = (body_w_dip * scale).round();
         let bh = (body_h_dip * scale).round();
         let body_rect = RectF::new(0.0, 0.0, bw, bh);
@@ -230,29 +456,64 @@ impl CalcLayout {
             btn_px,
         ));
 
-        // Display band inside the Basic pane.
+        // Display band inside the active Basic / Scientific pane (shifted for RPN when enabled).
         let disp_x = main_origin_x + (16.0 * scale).round();
-        let disp_w = ((BASIC_WIDTH_DIP - 32.0) * scale).round().max(1.0);
+        let disp_w = ((pane_w_dip - 32.0) * scale).round().max(1.0);
+        let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if rpn_enabled {
+            let z_r = snap_rect(RectF::new(disp_x, (40.0 * scale).round(), disp_w, (14.0 * scale).round()));
+            let y_r = snap_rect(RectF::new(disp_x, (54.0 * scale).round(), disp_w, (16.0 * scale).round()));
+            let pill_y = ((body_h_dip - PAD_DIP - (5.0 * if mt >= 0.5 { SCI_KEY_H_DIP } else { BASIC_KEY_SIZE_DIP } + 4.0 * if mt >= 0.5 { SCI_KEY_GAP_DIP } else { BASIC_KEY_GAP_DIP }) - 26.0) * scale).round();
+            let pill_h = (20.0 * scale).round();
+            let pill_w = (46.0 * scale).round();
+            let pill_gap = (6.0 * scale).round();
+            let start_px = disp_x;
+            let pills = RpnPill::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, &pill)| {
+                    (
+                        pill,
+                        snap_rect(RectF::new(
+                            start_px + i as f32 * (pill_w + pill_gap),
+                            pill_y,
+                            pill_w,
+                            pill_h,
+                        )),
+                    )
+                })
+                .collect();
+            (Some(z_r), Some(y_r), 54.0, 72.0, pills)
+        } else {
+            (None, None, 40.0, 58.0, Vec::new())
+        };
         let secondary_display = snap_rect(RectF::new(
             disp_x,
-            (40.0 * scale).round(),
+            (sec_y_dip * scale).round(),
             disp_w,
             (18.0 * scale).round(),
         ));
         let primary_display = snap_rect(RectF::new(
             disp_x,
-            (58.0 * scale).round(),
+            (prim_y_dip * scale).round(),
             disp_w,
             (42.0 * scale).round(),
         ));
+        let angle_badge_rect = (mt >= 0.5).then(|| {
+            snap_rect(RectF::new(
+                disp_x,
+                (primary_display.bottom() - 16.0 * scale).round(),
+                (38.0 * scale).round(),
+                (16.0 * scale).round(),
+            ))
+        });
 
-        // 4×5 Basic circular grid (`y = 104..366 DIP`).
-        let keypad_top_dip = BASIC_HEIGHT_DIP - PAD_DIP - (5.0 * BASIC_KEY_SIZE_DIP + 4.0 * BASIC_KEY_GAP_DIP);
+        // 4×5 Basic circular grid.
+        let basic_keypad_top_dip = body_h_dip - PAD_DIP - (5.0 * BASIC_KEY_SIZE_DIP + 4.0 * BASIC_KEY_GAP_DIP);
         let mut keys = Vec::with_capacity(20);
         for (r, row) in BasicKey::GRID.iter().enumerate() {
             for (c, &key) in row.iter().enumerate() {
                 let x_dip = main_x_dip + PAD_DIP + c as f32 * (BASIC_KEY_SIZE_DIP + BASIC_KEY_GAP_DIP);
-                let y_dip = keypad_top_dip + r as f32 * (BASIC_KEY_SIZE_DIP + BASIC_KEY_GAP_DIP);
+                let y_dip = basic_keypad_top_dip + r as f32 * (BASIC_KEY_SIZE_DIP + BASIC_KEY_GAP_DIP);
                 let rect = snap_rect(RectF::new(
                     x_dip * scale,
                     y_dip * scale,
@@ -267,6 +528,36 @@ impl CalcLayout {
             }
         }
         let keys: [KeyRect; 20] = keys.try_into().expect("Basic 4x5 grid always has 20 keys");
+
+        // 10×5 Scientific capsule grid (`final.mp4`).
+        let sci_keys = if mt >= 0.5 {
+            let sci_top_dip = body_h_dip - PAD_DIP - (5.0 * SCI_KEY_H_DIP + 4.0 * SCI_KEY_GAP_DIP);
+            let mut list = Vec::with_capacity(50);
+            for (r, row) in SciKey::GRID.iter().enumerate() {
+                for (c, &key) in row.iter().enumerate() {
+                    let group_extra = if c >= 6 { SCI_GROUP_GAP_DIP } else { 0.0 };
+                    let x_dip = main_x_dip
+                        + PAD_DIP
+                        + c as f32 * (SCI_KEY_W_DIP + SCI_KEY_GAP_DIP)
+                        + group_extra;
+                    let y_dip = sci_top_dip + r as f32 * (SCI_KEY_H_DIP + SCI_KEY_GAP_DIP);
+                    let rect = snap_rect(RectF::new(
+                        x_dip * scale,
+                        y_dip * scale,
+                        SCI_KEY_W_DIP * scale,
+                        SCI_KEY_H_DIP * scale,
+                    ));
+                    list.push(SciKeyRect {
+                        key,
+                        rect,
+                        radius: SCI_KEY_RADIUS_DIP * scale,
+                    });
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
 
         // History list items (only laid out when sidebar is visible).
         let (sidebar_list_rect, history_items, history_content_h, history_max_scroll) =
@@ -345,7 +636,13 @@ impl CalcLayout {
             mode_btn,
             secondary_display,
             primary_display,
+            angle_badge_rect,
+            rpn_z_rect,
+            rpn_y_rect,
+            rpn_pills,
             keys,
+            sci_keys,
+            rpn_enabled,
         }
     }
 
@@ -394,12 +691,25 @@ impl CalcLayout {
         if self.mode_btn.contains(x, y) {
             return Some(CalcHit::ModeButton);
         }
-        for k in &self.keys {
-            // Circular hit test matches the visual button silhouette accurately.
-            let dx = x - k.rect.center_x();
-            let dy = y - k.rect.center_y();
-            if dx * dx + dy * dy <= k.radius * k.radius {
-                return Some(CalcHit::Key(k.key));
+        for &(pill, rect) in &self.rpn_pills {
+            if rect.contains(x, y) {
+                return Some(CalcHit::RpnPill(pill));
+            }
+        }
+        if !self.sci_keys.is_empty() {
+            for k in &self.sci_keys {
+                if k.rect.contains(x, y) {
+                    return Some(CalcHit::SciKey(k.key));
+                }
+            }
+        } else {
+            for k in &self.keys {
+                // Circular hit test matches the visual button silhouette accurately.
+                let dx = x - k.rect.center_x();
+                let dy = y - k.rect.center_y();
+                if dx * dx + dy * dy <= k.radius * k.radius {
+                    return Some(CalcHit::Key(k.key));
+                }
             }
         }
         if let Some(list_rect) = self.sidebar_list_rect
@@ -434,9 +744,20 @@ impl CalcLayout {
             order.push(CalcHit::Trash);
         }
         order.push(CalcHit::ModeButton);
-        for row in &BasicKey::GRID {
-            for &key in row {
-                order.push(CalcHit::Key(key));
+        for &(pill, _) in &self.rpn_pills {
+            order.push(CalcHit::RpnPill(pill));
+        }
+        if !self.sci_keys.is_empty() {
+            for row in &SciKey::GRID {
+                for &key in row {
+                    order.push(CalcHit::SciKey(key));
+                }
+            }
+        } else {
+            for row in &BasicKey::GRID {
+                for &key in row {
+                    order.push(CalcHit::Key(key));
+                }
             }
         }
         order
@@ -510,5 +831,25 @@ mod tests {
         assert!(!CalcLayout::capabilities(false).maximizable);
         // Tab order includes sidebar, trash, mode, and all 20 keys.
         assert_eq!(layout.tab_order().len(), 23);
+    }
+
+    #[test]
+    fn scientific_10x5_and_rpn_dimensions_match_spec_exact() {
+        let sci = CalcLayout::compute_mode(1.0, 0.0, 1.0, false, &[], 1_700_000_000, 0, 0.0, Language::PtBr);
+        assert_eq!((sci.body_rect.width, sci.body_rect.height), (592.0, 378.0));
+        assert_eq!(sci.sci_keys.len(), 50);
+        assert_eq!(sci.sci_keys[0].rect.x, 12.0);
+        assert_eq!(sci.sci_keys[9].rect.right(), 580.0);
+        // Group gap between col 5 (`mr`) and col 6 (`⌫`) equals 7 + 5 = 12 DIP.
+        assert_eq!(sci.sci_keys[6].rect.x - sci.sci_keys[5].rect.right(), 12.0);
+        assert_eq!(sci.tab_order().len(), 52);
+
+        let sci_hist = CalcLayout::compute_mode(1.0, 1.0, 1.0, false, &[], 1_700_000_000, 0, 0.0, Language::PtBr);
+        assert_eq!((sci_hist.body_rect.width, sci_hist.body_rect.height), (820.0, 378.0));
+
+        let rpn = CalcLayout::compute_mode(1.0, 0.0, 0.0, true, &[], 1_700_000_000, 0, 0.0, Language::PtBr);
+        assert_eq!((rpn.body_rect.width, rpn.body_rect.height), (232.0, 424.0));
+        assert_eq!(rpn.rpn_pills.len(), 3);
+        assert!(rpn.rpn_z_rect.is_some() && rpn.rpn_y_rect.is_some());
     }
 }

@@ -12,8 +12,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use calc_core::{
-    BinaryOp, CalcMode, CalculatorEngine, CalculatorPreferences, FnLabels, HISTORY_FILE,
-    HistoryStore, PREFS_FILE, PostfixOp, load_prefs, save_prefs,
+    BinaryOp, CalcMode, CalculatorEngine, CalculatorPreferences, ConstKind, FnLabels,
+    FormatOptions, HISTORY_FILE, HistoryStore, PREFS_FILE, PostfixOp, UnaryFn, load_prefs,
+    save_prefs,
 };
 use mako_chrome::{ChromeAction, WindowChromeState};
 use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
@@ -21,32 +22,39 @@ use mako_ui::widgets::button::ButtonPhysics;
 use mako_ui::widgets::sidebar::{SidebarPhysics, SidebarRows};
 use mako_ui::widgets::text_field::Clipboard;
 use mako_ui::{Canvas, TextCacheBudget, TextEngine, ThemeTokens};
+use shell_core::app_menus::AppMenu;
 use shell_core::i18n::calculator_strings_in;
 use shell_core::{Appearance, DockConfig, DockTheme, Language, ScreenRect};
 use shell_ipc::{CalculatorMessage, CalculatorMode};
 use shell_ports::SystemFonts;
 
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::file_dialog::pick_save_path;
 use crate::app_kit::input::system_prefers_reduced_motion;
 use crate::app_kit::wallpaper::WallpaperProbe;
+use crate::app_menus::Actions;
 use crate::app_window::{current_modifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::{all_monitors_metrics, monitor_metrics_at, pointer_monitor_metrics, system_ui_language};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_fs::local_utc_offset_secs;
 use crate::finder_ipc::CalculatorIpcServer;
 use crate::glass_menu::GlassBackdropContext;
-use crate::glass_panels::show_confirm_dialog_styled;
+use crate::glass_panels::{show_confirm_dialog_styled, show_info_card_dialog};
 use crate::settings::{default_dock_config_path, dock_config_path};
 
 use self::layered_host::{
     CalcCursor, CalcHitZone, CalcHostCtx, CalcHostHandler, CalcMouseButton,
     run_layered_calc_window,
 };
-use self::layout::{BASIC_HEIGHT_DIP, BASIC_WIDTH_DIP, BasicKey, CalcHit, CalcLayout, SIDEBAR_SPAN_DIP};
+use self::layout::{
+    BASIC_HEIGHT_DIP, BASIC_WIDTH_DIP, BasicKey, CalcHit, CalcLayout, RPN_EXTRA_H_DIP, RpnPill,
+    SCI_WIDTH_DIP, SIDEBAR_SPAN_DIP, SciKey,
+};
 use self::menus::{
     CMD_HIST_COPY_EXPR, CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_MODE_BASIC,
-    CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY, history_context_entries, mode_menu_entries,
-    open_calc_menu, overflow_menu_entries,
+    CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY, CMD_TOGGLE_RPN,
+    CalcMenuAction, CalcMenuState, build_app_menus, history_context_entries, mode_menu_entries,
+    open_calc_menu, overflow_menu_entries, shortcut_card_lines,
 };
 use self::scene::{CalcPalette, CalcScene, CalcView};
 
@@ -59,16 +67,20 @@ const SIDEBAR_SPRING: SpringSpec = SpringSpec {
 };
 const WHEEL_STEP_DIP: f32 = 42.0;
 const HISTORY_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
 
 const VK_C: u16 = b'C' as u16;
 const VK_H: u16 = b'H' as u16;
 const VK_M: u16 = b'M' as u16;
+const VK_R: u16 = b'R' as u16;
 const VK_T: u16 = b'T' as u16;
 const VK_V: u16 = b'V' as u16;
 const VK_W: u16 = b'W' as u16;
 const VK_Y: u16 = b'Y' as u16;
 const VK_Z: u16 = b'Z' as u16;
 const VK_1: u16 = b'1' as u16;
+const VK_2: u16 = b'2' as u16;
+const VK_SHIFT: u16 = 0x10;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_NUMPAD9: u16 = 0x69;
 const VK_MULTIPLY: u16 = 0x6A;
@@ -158,6 +170,9 @@ enum PendingModalKind {
     HistoryMenu { id: u64, anchor: (i32, i32) },
     ConfirmDeleteOne { id: u64 },
     ConfirmClearAll,
+    ExportHistory,
+    ShowShortcuts,
+    ShowAbout,
 }
 
 pub(crate) struct CalculatorApp {
@@ -180,6 +195,11 @@ pub(crate) struct CalculatorApp {
     scene: CalcScene,
     wallpaper: Option<WallpaperProbe>,
     sidebar_spring: DampedSpring,
+    mode_spring: DampedSpring,
+    shift_held_second: bool,
+    tooltip_key: Option<SciKey>,
+    tooltip_due_at: Option<Instant>,
+    tooltip_shown: bool,
     buttons: ButtonPhysics<BasicKey>,
     sidebar_physics: SidebarPhysics<u64>,
     chrome: WindowChromeState,
@@ -191,6 +211,7 @@ pub(crate) struct CalculatorApp {
     display_scroll_px: f32,
     display_drag_start: Option<(f32, f32)>,
     pending_modal: Option<PendingAction>,
+    menu_actions: Actions<CalcMenuAction>,
     last_step: Option<Instant>,
     layout: CalcLayout,
     ipc_tx: Sender<CalculatorMessage>,
@@ -213,12 +234,25 @@ impl CalculatorApp {
         let utc_offset = local_utc_offset_secs();
 
         let mut engine = CalculatorEngine::new();
-        engine.mode = CalcMode::Basic;
+        let initial_mode = if prefs.mode == CalcMode::Scientific {
+            CalcMode::Scientific
+        } else {
+            CalcMode::Basic
+        };
+        engine.mode = initial_mode;
         engine.angle_unit = prefs.angle_unit;
+        engine.seed_rng((unix_now_s() as u64) ^ 0x517C_C1B7_2722_0A95);
+        if prefs.rpn_enabled && initial_mode != CalcMode::Programmer && !prefs.convert_enabled {
+            engine.set_rpn_enabled(true);
+        }
 
         let sidebar_init = if prefs.history_open { 1.0 } else { 0.0 };
         let mut sidebar_spring = DampedSpring::new(sidebar_init, SIDEBAR_SPRING);
         sidebar_spring.snap(sidebar_init);
+
+        let mode_init = if initial_mode == CalcMode::Scientific { 1.0 } else { 0.0 };
+        let mut mode_spring = DampedSpring::new(mode_init, SIDEBAR_SPRING);
+        mode_spring.snap(mode_init);
 
         let mut buttons = ButtonPhysics::default();
         buttons.set_reduced_motion(reduced);
@@ -229,9 +263,17 @@ impl CalculatorApp {
         chrome.on_focus_changed(true);
 
         let (ipc_tx, ipc_rx) = mpsc::channel();
-        let layout = CalcLayout::compute(
+        let init_pane_w = if initial_mode == CalcMode::Scientific {
+            SCI_WIDTH_DIP
+        } else {
+            BASIC_WIDTH_DIP
+        };
+        let init_body_h = BASIC_HEIGHT_DIP + if engine.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+        let layout = CalcLayout::compute_mode(
             scale,
             sidebar_init,
+            mode_init,
+            engine.rpn_enabled,
             engine.history.entries(),
             unix_now_s(),
             utc_offset,
@@ -250,7 +292,12 @@ impl CalculatorApp {
             os_dark,
             lang,
             scale,
-            window_rect: ScreenRect::new(0, 0, (BASIC_WIDTH_DIP * scale).round() as i32, (BASIC_HEIGHT_DIP * scale).round() as i32),
+            window_rect: ScreenRect::new(
+                0,
+                0,
+                (init_pane_w * scale).round() as i32,
+                (init_body_h * scale).round() as i32,
+            ),
             utc_offset_secs: utc_offset,
             focused: true,
             modal_open: false,
@@ -259,6 +306,11 @@ impl CalculatorApp {
             scene: CalcScene::default(),
             wallpaper: None,
             sidebar_spring,
+            mode_spring,
+            shift_held_second: false,
+            tooltip_key: None,
+            tooltip_due_at: None,
+            tooltip_shown: false,
             buttons,
             sidebar_physics,
             chrome,
@@ -270,6 +322,7 @@ impl CalculatorApp {
             display_scroll_px: 0.0,
             display_drag_start: None,
             pending_modal: None,
+            menu_actions: Actions::default(),
             last_step: None,
             layout,
             ipc_tx,
@@ -334,9 +387,11 @@ impl CalculatorApp {
     }
 
     fn recompute_layout(&mut self) {
-        self.layout = CalcLayout::compute(
+        self.layout = CalcLayout::compute_mode(
             self.scale,
             self.sidebar_spring.value.clamp(0.0, 1.0),
+            self.mode_spring.value.clamp(0.0, 1.0),
+            self.engine.rpn_enabled,
             self.engine.history.entries(),
             unix_now_s(),
             self.utc_offset_secs,
@@ -344,6 +399,161 @@ impl CalculatorApp {
             self.lang,
         );
         self.history_scroll_px = self.history_scroll_px.clamp(0.0, self.layout.history_max_scroll);
+    }
+
+    fn clear_tooltip(&mut self) -> bool {
+        let was_shown = self.tooltip_shown;
+        self.tooltip_key = None;
+        self.tooltip_due_at = None;
+        self.tooltip_shown = false;
+        was_shown
+    }
+
+    fn set_mode(&mut self, mode: CalcMode, ctx: &mut CalcHostCtx<'_>) {
+        if mode == CalcMode::Programmer {
+            return;
+        }
+        if self.engine.mode == mode {
+            return;
+        }
+        self.engine.mode = mode;
+        self.prefs.mode = mode;
+        if mode == CalcMode::Basic {
+            self.engine.set_second_layer(false);
+            self.shift_held_second = false;
+        }
+        self.hovered = None;
+        self.pressed = None;
+        self.kb_focus = None;
+        self.clear_tooltip();
+        let target = if mode == CalcMode::Scientific { 1.0 } else { 0.0 };
+        self.mode_spring.set_target(target);
+        if self.reduced_motion {
+            self.mode_spring.snap(target);
+            self.scene.release_glass();
+            self.recompute_layout();
+            ctx.request_full_redraw();
+        } else {
+            self.last_step = Some(Instant::now());
+            ctx.request_animation();
+        }
+        self.save_prefs();
+    }
+
+    fn toggle_rpn(&mut self, ctx: &mut CalcHostCtx<'_>) {
+        if self.engine.mode == CalcMode::Programmer || self.prefs.convert_enabled {
+            return;
+        }
+        let next = !self.engine.rpn_enabled;
+        self.engine.set_rpn_enabled(next);
+        self.prefs.rpn_enabled = next;
+        self.hovered = None;
+        self.pressed = None;
+        self.display_scroll_px = 0.0;
+        self.clear_tooltip();
+        self.scene.release_glass();
+        self.recompute_layout();
+        ctx.request_full_redraw();
+        self.save_prefs();
+    }
+
+    fn trigger_sci_key(&mut self, key: SciKey, ctx: &mut CalcHostCtx<'_>) {
+        match key {
+            SciKey::Basic(bk) => {
+                self.trigger_key(bk, ctx);
+                return;
+            }
+            SciKey::LParen => self.engine.input_lparen(),
+            SciKey::RParen => self.engine.input_rparen(),
+            SciKey::MemClear => self.engine.memory_clear(),
+            SciKey::MemAdd => self.engine.memory_add(),
+            SciKey::MemSub => self.engine.memory_sub(),
+            SciKey::MemRecall => self.engine.memory_recall(),
+            SciKey::Second => {
+                self.shift_held_second = false;
+                self.engine.toggle_second_layer();
+            }
+            SciKey::Square => self.engine.input_postfix(PostfixOp::Square),
+            SciKey::Cube => self.engine.input_postfix(PostfixOp::Cube),
+            SciKey::Pow => self.engine.input_binary(BinaryOp::Pow),
+            SciKey::ExpOrPowY => {
+                if self.engine.second_layer {
+                    self.engine.input_binary(BinaryOp::Pow);
+                } else {
+                    self.engine.input_unary(UnaryFn::Exp);
+                }
+            }
+            SciKey::Pow10OrPow2 => {
+                if self.engine.second_layer {
+                    self.engine.input_unary(UnaryFn::Pow2);
+                } else {
+                    self.engine.input_unary(UnaryFn::Pow10);
+                }
+            }
+            SciKey::Reciprocal => self.engine.input_unary(UnaryFn::Reciprocal),
+            SciKey::Sqrt => self.engine.input_unary(UnaryFn::Sqrt),
+            SciKey::Cbrt => self.engine.input_unary(UnaryFn::Cbrt),
+            SciKey::YRoot => self.engine.input_binary(BinaryOp::YRoot),
+            SciKey::LnOrLogY => {
+                if self.engine.second_layer {
+                    self.engine.input_binary(BinaryOp::LogBase);
+                } else {
+                    self.engine.input_unary(UnaryFn::Ln);
+                }
+            }
+            SciKey::Log10OrLog2 => {
+                if self.engine.second_layer {
+                    self.engine.input_unary(UnaryFn::Log2);
+                } else {
+                    self.engine.input_unary(UnaryFn::Log10);
+                }
+            }
+            SciKey::Factorial => self.engine.input_postfix(PostfixOp::Factorial),
+            SciKey::Sin => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Asin
+            } else {
+                UnaryFn::Sin
+            }),
+            SciKey::Cos => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Acos
+            } else {
+                UnaryFn::Cos
+            }),
+            SciKey::Tan => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Atan
+            } else {
+                UnaryFn::Tan
+            }),
+            SciKey::ConstE => self.engine.input_constant(ConstKind::E),
+            SciKey::Ee => self.engine.input_binary(BinaryOp::Ee),
+            SciKey::Rand => {
+                let _ = self.engine.input_random();
+            }
+            SciKey::Sinh => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Asinh
+            } else {
+                UnaryFn::Sinh
+            }),
+            SciKey::Cosh => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Acosh
+            } else {
+                UnaryFn::Cosh
+            }),
+            SciKey::Tanh => self.engine.input_unary(if self.engine.second_layer {
+                UnaryFn::Atanh
+            } else {
+                UnaryFn::Tanh
+            }),
+            SciKey::ConstPi => self.engine.input_constant(ConstKind::Pi),
+            SciKey::AngleToggle => {
+                self.engine.toggle_angle_unit();
+                self.prefs.angle_unit = self.engine.angle_unit;
+                self.save_prefs();
+            }
+        }
+        self.display_scroll_px = 0.0;
+        self.recompute_layout();
+        ctx.request_full_redraw();
     }
 
     fn set_history_open(&mut self, open: bool, ctx: &mut CalcHostCtx<'_>) {
@@ -451,13 +661,11 @@ impl CalculatorApp {
                     }
                     ctx.focus();
                 }
-                CalculatorMessage::SetMode { mode } => {
-                    // Etapa 2 implements Basic; other modes land in Etapas 3–4.
-                    if mode == CalculatorMode::Basic {
-                        self.engine.mode = CalcMode::Basic;
-                        ctx.request_full_redraw();
-                    }
-                }
+                CalculatorMessage::SetMode { mode } => match mode {
+                    CalculatorMode::Basic => self.set_mode(CalcMode::Basic, ctx),
+                    CalculatorMode::Scientific => self.set_mode(CalcMode::Scientific, ctx),
+                    CalculatorMode::Programmer => {}
+                },
                 CalculatorMessage::AppearanceChanged { appearance } => {
                     self.appearance = appearance;
                     self.lang = appearance.menu_bar.language.resolve(system_ui_language());
@@ -495,9 +703,17 @@ impl CalculatorApp {
                     self.window_rect.x + self.layout.mode_btn.x.round() as i32,
                     self.window_rect.y + self.layout.mode_btn.bottom().round() as i32 + 4,
                 );
-                let entries = mode_menu_entries(self.lang, self.engine.mode, self.prefs.convert_enabled);
-                if let Some(CMD_MODE_BASIC) = open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
-                    self.engine.mode = CalcMode::Basic;
+                let entries = mode_menu_entries(
+                    self.lang,
+                    self.engine.mode,
+                    self.prefs.convert_enabled,
+                    self.engine.rpn_enabled,
+                );
+                match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                    Some(CMD_MODE_BASIC) => self.set_mode(CalcMode::Basic, ctx),
+                    Some(CMD_MODE_SCIENTIFIC) => self.set_mode(CalcMode::Scientific, ctx),
+                    Some(CMD_TOGGLE_RPN) => self.toggle_rpn(ctx),
+                    _ => {}
                 }
             }
             PendingModalKind::OverflowMenu => {
@@ -578,6 +794,47 @@ impl CalculatorApp {
                     self.recompute_layout();
                 }
             }
+            PendingModalKind::ExportHistory => {
+                if let Some(path) = pick_save_path(
+                    &[(t.export_filter_txt, "*.txt")],
+                    Some("txt"),
+                    Some("calculator-history.txt"),
+                ) {
+                    let mut out = String::new();
+                    for entry in self.engine.history.entries() {
+                        if let Some(res) = entry.full_result(self.lang, self.prefs.thousands_separator)
+                        {
+                            out.push_str(&entry.expr_plain);
+                            out.push_str(" = ");
+                            out.push_str(&res);
+                            out.push('\n');
+                        }
+                    }
+                    let _ = std::fs::write(path, out);
+                }
+            }
+            PendingModalKind::ShowShortcuts => {
+                show_info_card_dialog(
+                    mon,
+                    &theme,
+                    self.scale,
+                    t.shortcuts_title.to_string(),
+                    shortcut_card_lines(self.lang),
+                    self.lang,
+                    GlassBackdropContext::default(),
+                );
+            }
+            PendingModalKind::ShowAbout => {
+                show_info_card_dialog(
+                    mon,
+                    &theme,
+                    self.scale,
+                    t.about_calc.to_string(),
+                    vec![(t.app_name.to_string(), env!("CARGO_PKG_VERSION").to_string())],
+                    self.lang,
+                    GlassBackdropContext::default(),
+                );
+            }
         }
 
         self.modal_open = false;
@@ -620,6 +877,16 @@ impl CalculatorApp {
                 ctx.wake.wake();
             }
             CalcHit::Key(k) => self.trigger_key(k, ctx),
+            CalcHit::SciKey(k) => self.trigger_sci_key(k, ctx),
+            CalcHit::RpnPill(pill) => {
+                match pill {
+                    RpnPill::SwapXY => self.engine.rpn_swap_xy(),
+                    RpnPill::RollDown => self.engine.rpn_roll_down(),
+                    RpnPill::Drop => self.engine.rpn_drop(),
+                }
+                self.display_scroll_px = 0.0;
+                ctx.request_full_redraw();
+            }
             CalcHit::HistoryRow(id) => {
                 self.selected_history = Some(id);
                 if self.engine.restore_history(id) {
@@ -687,10 +954,27 @@ impl CalcHostHandler for CalculatorApp {
         };
         let sb_anim = self.sidebar_physics.set_hovered(row_hover);
 
+        let tip_key = match hit {
+            Some(CalcHit::SciKey(sk))
+                if sk.tooltip(self.engine.second_layer, self.lang).is_some() =>
+            {
+                Some(sk)
+            }
+            _ => None,
+        };
+        let mut tip_cleared = false;
+        if tip_key != self.tooltip_key {
+            tip_cleared = self.clear_tooltip();
+            if let Some(sk) = tip_key {
+                self.tooltip_key = Some(sk);
+                self.tooltip_due_at = Some(Instant::now() + TOOLTIP_DELAY);
+            }
+        }
+
         if btn_anim || sb_anim {
             self.last_step = Some(Instant::now());
             ctx.request_animation();
-        } else if prev_hover != hit || chrome_changed {
+        } else if prev_hover != hit || chrome_changed || tip_cleared {
             ctx.request_full_redraw();
         }
     }
@@ -699,6 +983,7 @@ impl CalcHostHandler for CalculatorApp {
         if self.modal_open {
             return;
         }
+        let _ = self.clear_tooltip();
         let hit = self.layout.hit_test(x, y);
         if button == CalcMouseButton::Right {
             if let Some(CalcHit::HistoryRow(id)) = hit {
@@ -775,10 +1060,14 @@ impl CalcHostHandler for CalculatorApp {
 
     fn on_pointer_leave(&mut self, ctx: &mut CalcHostCtx<'_>) {
         self.hovered = None;
+        let tip_cleared = self.clear_tooltip();
         let _ = self.buttons.set_hovered(None);
         let _ = self.sidebar_physics.set_hovered(None);
         let _ = self.chrome.on_pointer_leave();
         self.last_step = Some(Instant::now());
+        if tip_cleared {
+            ctx.request_full_redraw();
+        }
         ctx.request_animation();
     }
 
@@ -868,8 +1157,15 @@ impl CalcHostHandler for CalculatorApp {
                     return true;
                 }
                 VK_1 => {
-                    self.engine.mode = CalcMode::Basic;
-                    ctx.request_full_redraw();
+                    self.set_mode(CalcMode::Basic, ctx);
+                    return true;
+                }
+                VK_2 => {
+                    self.set_mode(CalcMode::Scientific, ctx);
+                    return true;
+                }
+                VK_R => {
+                    self.toggle_rpn(ctx);
                     return true;
                 }
                 _ => {}
@@ -884,11 +1180,28 @@ impl CalcHostHandler for CalculatorApp {
             ctx.request_full_redraw();
             return true;
         }
+        if mods.alt && vk_code == VK_V {
+            self.engine.input_unary(UnaryFn::Sqrt);
+            self.display_scroll_px = 0.0;
+            ctx.request_full_redraw();
+            return true;
+        }
         if mods.alt && vk_code == VK_OEM_MINUS {
             self.trigger_key(BasicKey::Negate, ctx);
             return true;
         }
         if mods.alt {
+            return false;
+        }
+
+        // Holding Shift in Scientific mode previews the `2nd` layer cleanly.
+        if vk_code == VK_SHIFT
+            && self.engine.mode == CalcMode::Scientific
+            && !self.engine.second_layer
+        {
+            self.shift_held_second = true;
+            self.engine.set_second_layer(true);
+            ctx.request_full_redraw();
             return false;
         }
 
@@ -1008,7 +1321,13 @@ impl CalcHostHandler for CalculatorApp {
         }
     }
 
-    fn on_key_up(&mut self, _vk: u16, _ctx: &mut CalcHostCtx<'_>) {}
+    fn on_key_up(&mut self, vk_code: u16, ctx: &mut CalcHostCtx<'_>) {
+        if vk_code == VK_SHIFT && self.shift_held_second {
+            self.shift_held_second = false;
+            self.engine.set_second_layer(false);
+            ctx.request_full_redraw();
+        }
+    }
 
     fn on_char(&mut self, ch: char, ctx: &mut CalcHostCtx<'_>) -> bool {
         if self.modal_open || current_modifiers().ctrl || current_modifiers().alt {
@@ -1023,6 +1342,13 @@ impl CalcHostHandler for CalculatorApp {
             '/' | '÷' => self.trigger_key(BasicKey::Divide, ctx),
             '%' => self.trigger_key(BasicKey::Percent, ctx),
             '=' => self.trigger_key(BasicKey::Equals, ctx),
+            '(' => self.trigger_sci_key(SciKey::LParen, ctx),
+            ')' => self.trigger_sci_key(SciKey::RParen, ctx),
+            '^' => self.trigger_sci_key(SciKey::Pow, ctx),
+            '!' => self.trigger_sci_key(SciKey::Factorial, ctx),
+            'p' | 'P' => self.trigger_sci_key(SciKey::ConstPi, ctx),
+            'e' => self.trigger_sci_key(SciKey::ConstE, ctx),
+            'E' => self.trigger_sci_key(SciKey::Ee, ctx),
             'c' | 'C' => self.trigger_key(BasicKey::Clear, ctx),
             _ => return false,
         }
@@ -1031,6 +1357,13 @@ impl CalcHostHandler for CalculatorApp {
 
     fn on_focus(&mut self, focused: bool, ctx: &mut CalcHostCtx<'_>) {
         self.focused = focused;
+        if !focused && self.shift_held_second {
+            self.shift_held_second = false;
+            self.engine.set_second_layer(false);
+        }
+        if !focused {
+            let _ = self.clear_tooltip();
+        }
         self.chrome.on_focus_changed(focused);
         ctx.request_full_redraw();
     }
@@ -1071,6 +1404,115 @@ impl CalcHostHandler for CalculatorApp {
         }
     }
 
+    fn build_app_menus(&mut self) -> Vec<AppMenu> {
+        build_app_menus(
+            &mut self.menu_actions,
+            CalcMenuState {
+                lang: self.lang,
+                mode: self.engine.mode,
+                convert_enabled: self.prefs.convert_enabled,
+                rpn_enabled: self.engine.rpn_enabled,
+                history_open: self.prefs.history_open,
+                has_history: !self.engine.history.is_empty(),
+                thousands_separator: self.prefs.thousands_separator,
+                decimal_places: self.prefs.decimal_places,
+                always_on_top: self.prefs.always_on_top,
+                modal_open: self.modal_open,
+            },
+        )
+    }
+
+    fn on_menu_command(&mut self, id: u32, ctx: &mut CalcHostCtx<'_>) {
+        let Some(action) = self.menu_actions.get(id) else {
+            return;
+        };
+        match action {
+            CalcMenuAction::ExportHistory => {
+                if !self.engine.history.is_empty() {
+                    self.pending_modal = Some(PendingAction {
+                        kind: PendingModalKind::ExportHistory,
+                    });
+                    ctx.wake.wake();
+                }
+            }
+            CalcMenuAction::Close => {
+                self.flush_history_if_due(true);
+                self.save_prefs();
+                ctx.request_quit();
+            }
+            CalcMenuAction::Undo => {
+                if self.engine.undo() {
+                    ctx.request_full_redraw();
+                }
+            }
+            CalcMenuAction::Redo => {
+                if self.engine.redo() {
+                    ctx.request_full_redraw();
+                }
+            }
+            CalcMenuAction::CopyResult => self.copy_result(),
+            CalcMenuAction::CopyExpr => self.copy_expression(),
+            CalcMenuAction::Paste => self.paste_from_clipboard(ctx),
+            CalcMenuAction::Clear => self.trigger_key(BasicKey::Clear, ctx),
+            CalcMenuAction::ClearAll => {
+                self.engine.clear_all();
+                self.buttons.kick(BasicKey::Clear);
+                ctx.request_animation();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::SetMode(mode) => self.set_mode(mode, ctx),
+            CalcMenuAction::ConvertPlaceholder | CalcMenuAction::MathNotesPlaceholder => {}
+            CalcMenuAction::ToggleHistory => self.set_history_open(!self.prefs.history_open, ctx),
+            CalcMenuAction::ToggleRpn => self.toggle_rpn(ctx),
+            CalcMenuAction::ToggleThousands => {
+                self.prefs.thousands_separator = !self.prefs.thousands_separator;
+                self.save_prefs();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::SetDecimalPlaces(places) => {
+                self.prefs.decimal_places = places.map(|n| n.min(15));
+                self.save_prefs();
+                ctx.request_full_redraw();
+            }
+            CalcMenuAction::Minimize => ctx.minimize(),
+            CalcMenuAction::ToggleAlwaysOnTop => {
+                self.prefs.always_on_top = !self.prefs.always_on_top;
+                ctx.set_always_on_top(self.prefs.always_on_top);
+                self.save_prefs();
+            }
+            CalcMenuAction::ShowShortcuts => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ShowShortcuts,
+                });
+                ctx.wake.wake();
+            }
+            CalcMenuAction::ShowAbout => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ShowAbout,
+                });
+                ctx.wake.wake();
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        if !self.tooltip_shown {
+            self.tooltip_due_at
+        } else {
+            None
+        }
+    }
+
+    fn on_deadline(&mut self, now: Instant, ctx: &mut CalcHostCtx<'_>) {
+        if let Some(due) = self.tooltip_due_at
+            && !self.tooltip_shown
+            && now >= due
+        {
+            self.tooltip_shown = true;
+            ctx.request_full_redraw();
+        }
+    }
+
     fn hit_test_body(&self, x: f32, y: f32) -> CalcHitZone {
         if !self.layout.body_rect.contains(x, y) {
             return CalcHitZone::Transparent;
@@ -1084,9 +1526,15 @@ impl CalcHostHandler for CalculatorApp {
 
     fn cursor_for_body(&self, x: f32, y: f32) -> CalcCursor {
         match self.layout.hit_test(x, y) {
-            Some(CalcHit::Key(_) | CalcHit::SidebarToggle | CalcHit::ModeButton | CalcHit::Overflow | CalcHit::HistoryRow(_)) => {
-                CalcCursor::Hand
-            }
+            Some(
+                CalcHit::Key(_)
+                | CalcHit::SciKey(_)
+                | CalcHit::RpnPill(_)
+                | CalcHit::SidebarToggle
+                | CalcHit::ModeButton
+                | CalcHit::Overflow
+                | CalcHit::HistoryRow(_),
+            ) => CalcCursor::Hand,
             Some(CalcHit::Trash) if !self.engine.history.is_empty() => CalcCursor::Hand,
             _ => CalcCursor::Arrow,
         }
@@ -1103,6 +1551,7 @@ impl CalcHostHandler for CalculatorApp {
             MotionPreference::Full
         };
         let sb_width_moving = self.sidebar_spring.step_with_motion(dt, motion);
+        let mode_moving = self.mode_spring.step_with_motion(dt, motion);
         let btn_moving = self.buttons.step(now);
         let row_moving = if let Some(sel) = self.selected_history {
             let idx = HistoryRowIndex {
@@ -1113,11 +1562,11 @@ impl CalcHostHandler for CalculatorApp {
         } else {
             false
         };
-        if sb_width_moving {
+        if sb_width_moving || mode_moving {
             self.scene.release_glass();
             self.recompute_layout();
         }
-        let still = sb_width_moving || btn_moving || row_moving;
+        let still = sb_width_moving || mode_moving || btn_moving || row_moving;
         if !still {
             self.last_step = None;
         }
@@ -1148,6 +1597,39 @@ impl CalcHostHandler for CalculatorApp {
             ))
         });
 
+        let fmt_opts = FormatOptions {
+            lang: self.lang,
+            use_thousands: self.prefs.thousands_separator,
+            max_sig: 12,
+            fixed_decimals: self.prefs.decimal_places,
+            compact_history: false,
+        };
+        let (rpn_z_str, rpn_y_str) = if self.engine.rpn_enabled {
+            let t = calculator_strings_in(self.lang);
+            let (z, y, _) = self.engine.rpn_view();
+            let fmt_reg = |v: calc_core::CalcDecimal| {
+                v.format(fmt_opts).unwrap_or_else(|| {
+                    match v.kind() {
+                        calc_core::DecimalKind::Undefined => t.error_undefined,
+                        _ => t.error_generic,
+                    }
+                    .to_string()
+                })
+            };
+            (Some(fmt_reg(z)), Some(fmt_reg(y)))
+        } else {
+            (None, None)
+        };
+        let tooltip = if self.tooltip_shown {
+            self.tooltip_key.and_then(|sk| {
+                let rect = self.layout.sci_keys.iter().find(|k| k.key == sk)?.rect;
+                let text = sk.tooltip(self.engine.second_layer, self.lang)?;
+                Some((rect, text))
+            })
+        } else {
+            None
+        };
+
         let press_fn = |k: BasicKey| self.buttons.motion(k).press.clamp(0.0, 1.0);
         let hover_fn = |k: BasicKey| self.buttons.motion(k).hover.clamp(0.0, 1.0);
         let view = CalcView {
@@ -1159,6 +1641,12 @@ impl CalcHostHandler for CalculatorApp {
             display: &display,
             clear_is_ac: self.engine.clear_button_is_ac(),
             pending_op: self.engine.pending_operator(),
+            angle_unit: self.engine.angle_unit,
+            second_layer: self.engine.second_layer,
+            has_memory: self.engine.has_memory(),
+            rpn_z: rpn_z_str.as_deref(),
+            rpn_y: rpn_y_str.as_deref(),
+            tooltip,
             focused_window: self.focused,
             modal_open: self.modal_open,
             hovered: self.hovered,
@@ -1185,12 +1673,18 @@ pub fn run_calculator_app() -> Result<(), String> {
     let prefs_path = default_calculator_prefs_path();
     let history_path = default_history_path();
     let prefs = load_prefs(&prefs_path);
-    let body_w_dip = if prefs.history_open {
-        BASIC_WIDTH_DIP + SIDEBAR_SPAN_DIP
+    let pane_w_dip = if prefs.mode == CalcMode::Scientific {
+        SCI_WIDTH_DIP
     } else {
         BASIC_WIDTH_DIP
     };
-    let (pos, scale) = initial_window_position(prefs.window_pos, body_w_dip, BASIC_HEIGHT_DIP);
+    let body_w_dip = if prefs.history_open {
+        pane_w_dip + SIDEBAR_SPAN_DIP
+    } else {
+        pane_w_dip
+    };
+    let body_h_dip = BASIC_HEIGHT_DIP + if prefs.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+    let (pos, scale) = initial_window_position(prefs.window_pos, body_w_dip, body_h_dip);
     let always_on_top = prefs.always_on_top;
     let app = CalculatorApp::new(prefs, prefs_path, history_path, scale);
     let title = calculator_strings_in(app.lang).app_name;
