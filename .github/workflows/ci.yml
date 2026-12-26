@@ -102,6 +102,7 @@ jobs:
             "shell/desktop-bin/src/main.rs"
             "shell/desktop-ui/src/lib.rs"
             "shell/space-core/src/lib.rs"
+            "shell/calc-core/src/lib.rs"
             "shell/notes-core/src/lib.rs"
             "shell/media-core/src/lib.rs"
             "shell/media-bin/src/main.rs"
