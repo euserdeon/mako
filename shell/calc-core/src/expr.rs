@@ -21,6 +21,8 @@ pub enum BinaryOp {
     Pow,
     /// `lhs ʸ√ rhs` evaluates as `y`-th root of `lhs` (`lhs.root(rhs)`).
     YRoot,
+    /// `lhs logᵧ rhs` evaluates as `log_rhs(lhs)` (`lhs.log_base(rhs)`).
+    LogBase,
     /// Scientific entry `a EE b` evaluates as `a * 10^b`.
     Ee,
     Mod,
@@ -35,6 +37,7 @@ impl BinaryOp {
             Self::Div => "÷",
             Self::Pow => "^",
             Self::YRoot => "ʸ√",
+            Self::LogBase => "logᵧ",
             Self::Ee => "e",
             Self::Mod => "mod",
         }
@@ -48,6 +51,7 @@ impl BinaryOp {
             Self::Div => lhs / rhs,
             Self::Pow => lhs.pow(rhs),
             Self::YRoot => lhs.root(rhs),
+            Self::LogBase => lhs.log_base(rhs),
             Self::Ee => lhs * rhs.pow10(),
             Self::Mod => lhs % rhs,
         }
@@ -74,6 +78,10 @@ pub enum UnaryFn {
     Ln,
     Log10,
     Log2,
+    Exp,
+    Pow10,
+    Pow2,
+    Reciprocal,
 }
 
 impl UnaryFn {
@@ -96,6 +104,10 @@ impl UnaryFn {
             Self::Ln => x.ln(),
             Self::Log10 => x.log10(),
             Self::Log2 => x.log2(),
+            Self::Exp => x.exp(),
+            Self::Pow10 => x.pow10(),
+            Self::Pow2 => CalcDecimal::from_i64(2).pow(x),
+            Self::Reciprocal => x.reciprocal(),
         }
     }
 
@@ -120,6 +132,10 @@ impl UnaryFn {
             Self::Ln => "ln(",
             Self::Log10 => "log₁₀(",
             Self::Log2 => "log₂(",
+            Self::Exp => "e^(",
+            Self::Pow10 => "10^(",
+            Self::Pow2 => "2^(",
+            Self::Reciprocal => "1/(",
         }
     }
 }
@@ -647,13 +663,16 @@ impl StackOp {
             Self::Bin(BinaryOp::Add | BinaryOp::Sub) => 1,
             Self::Bin(BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod) => 2,
             Self::UnaryMinus => 3,
-            Self::Bin(BinaryOp::Pow | BinaryOp::YRoot) => 4,
+            Self::Bin(BinaryOp::Pow | BinaryOp::YRoot | BinaryOp::LogBase) => 4,
             Self::Bin(BinaryOp::Ee) => 5,
         }
     }
 
     const fn right_assoc(self) -> bool {
-        matches!(self, Self::UnaryMinus | Self::Bin(BinaryOp::Pow | BinaryOp::YRoot))
+        matches!(
+            self,
+            Self::UnaryMinus | Self::Bin(BinaryOp::Pow | BinaryOp::YRoot | BinaryOp::LogBase)
+        )
     }
 }
 
@@ -739,7 +758,7 @@ fn evaluate_tokens(tokens: &[Token], angle: AngleUnit) -> EvalOutcome {
                     break;
                 }
             }
-        } else if matches!(new_op, StackOp::Bin(BinaryOp::Pow | BinaryOp::YRoot)) {
+        } else if matches!(new_op, StackOp::Bin(BinaryOp::Pow | BinaryOp::YRoot | BinaryOp::LogBase)) {
             // Pow binds tighter than unary minus (`-2^2 == -(2^2)`), looser than `Ee`.
             while *olen > 0 {
                 let top = ops[*olen - 1];

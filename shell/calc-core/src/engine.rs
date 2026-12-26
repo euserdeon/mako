@@ -12,6 +12,17 @@ use crate::prefs::CalcMode;
 
 /// Circular capacity for expression Undo / Redo snapshots.
 pub const MAX_UNDO_STEPS: usize = 32;
+/// Fixed stack-allocated RPN stack depth (32 × 24 B = 768 B on stack, zero heap allocations).
+pub const RPN_STACK_DEPTH: usize = 32;
+
+/// Dependency-free `SplitMix64` PRNG for Scientific `Rand` (`[0, 1)`).
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 /// Compact snapshot stored on the Undo/Redo stacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +58,11 @@ pub struct CalculatorEngine {
     pub angle_unit: AngleUnit,
     pub mode: CalcMode,
     pub second_layer: bool,
+    pub rpn_enabled: bool,
+    rpn_stack: [CalcDecimal; RPN_STACK_DEPTH],
+    rpn_editing: bool,
+    rpn_lift_on_digit: bool,
+    rng_state: u64,
     pub history: HistoryStore,
 }
 
@@ -70,8 +86,182 @@ impl CalculatorEngine {
             angle_unit: AngleUnit::Deg,
             mode: CalcMode::Basic,
             second_layer: false,
+            rpn_enabled: false,
+            rpn_stack: [CalcDecimal::ZERO; RPN_STACK_DEPTH],
+            rpn_editing: false,
+            rpn_lift_on_digit: false,
+            rng_state: 0xD1B5_4A32_D192_ED03,
             history: HistoryStore::default(),
         }
+    }
+
+    /// Seeds the internal `SplitMix64` generator used by `Rand` (e.g. from startup timestamp).
+    pub fn seed_rng(&mut self, seed: u64) {
+        self.rng_state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    }
+
+    /// Generates a uniform pseudo-random decimal in `[0, 1)` and inserts it into input or RPN `X`.
+    pub fn input_random(&mut self) -> CalcDecimal {
+        let bits = splitmix64_next(&mut self.rng_state) >> 11;
+        let unit = (bits as f64) / ((1u64 << 53) as f64);
+        let value = CalcDecimal::from_f64(unit);
+        self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_push_value(value);
+        } else {
+            self.last_result = None;
+            self.last_expr_display = None;
+            self.last_expr_tokens = None;
+            self.expr.set_from_decimal(value);
+        }
+        value
+    }
+
+    /// Toggles the `2nd` Scientific secondary key layer.
+    pub fn toggle_second_layer(&mut self) {
+        self.second_layer = !self.second_layer;
+    }
+
+    /// Sets the `2nd` Scientific layer explicitly (e.g. while `Shift` is held).
+    pub fn set_second_layer(&mut self, active: bool) {
+        self.second_layer = active;
+    }
+
+    /// Switches angular mode between Degrees (`Deg`) and Radians (`Rad`).
+    pub fn toggle_angle_unit(&mut self) {
+        self.angle_unit = match self.angle_unit {
+            AngleUnit::Deg => AngleUnit::Rad,
+            AngleUnit::Rad => AngleUnit::Deg,
+        };
+    }
+
+    /// `mc`: clears memory register to `0`.
+    pub fn memory_clear(&mut self) {
+        self.memory = CalcDecimal::ZERO;
+    }
+
+    /// `m+`: adds current displayed value to memory register.
+    pub fn memory_add(&mut self) {
+        let v = self.current_value();
+        if v.is_finite() {
+            self.memory = self.memory + v;
+        }
+    }
+
+    /// `m-`: subtracts current displayed value from memory register.
+    pub fn memory_sub(&mut self) {
+        let v = self.current_value();
+        if v.is_finite() {
+            self.memory = self.memory - v;
+        }
+    }
+
+    /// `mr`: recalls memory register into the active expression or RPN `X`.
+    pub fn memory_recall(&mut self) {
+        self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_push_value(self.memory);
+        } else {
+            self.last_result = None;
+            self.last_expr_display = None;
+            self.last_expr_tokens = None;
+            self.expr.set_from_decimal(self.memory);
+        }
+    }
+
+    /// Enables or disables Reverse Polish Notation (RPN) stack mode.
+    pub fn set_rpn_enabled(&mut self, enabled: bool) {
+        if self.rpn_enabled == enabled {
+            return;
+        }
+        let cur = self.current_value();
+        self.rpn_enabled = enabled;
+        self.rpn_editing = false;
+        self.rpn_lift_on_digit = enabled;
+        if enabled {
+            self.rpn_stack = [CalcDecimal::ZERO; RPN_STACK_DEPTH];
+            self.rpn_stack[0] = if cur.is_finite() { cur } else { CalcDecimal::ZERO };
+            self.expr.clear();
+            self.last_result = Some(self.rpn_stack[0]);
+        } else {
+            self.last_result = Some(self.rpn_stack[0]);
+            self.expr.clear();
+        }
+    }
+
+    /// Returns top three RPN registers as `(Z, Y, X)`.
+    pub fn rpn_view(&self) -> (CalcDecimal, CalcDecimal, CalcDecimal) {
+        (self.rpn_stack[2], self.rpn_stack[1], self.rpn_stack[0])
+    }
+
+    fn rpn_commit_editing(&mut self) {
+        if self.rpn_editing {
+            let v = self.expr.evaluate(self.angle_unit).value;
+            self.rpn_stack[0] = v;
+            self.expr.clear();
+            self.rpn_editing = false;
+        }
+    }
+
+    fn rpn_push_value(&mut self, value: CalcDecimal) {
+        for i in (1..RPN_STACK_DEPTH).rev() {
+            self.rpn_stack[i] = self.rpn_stack[i - 1];
+        }
+        self.rpn_stack[0] = value;
+        self.rpn_editing = false;
+        self.rpn_lift_on_digit = true;
+        self.expr.clear();
+        self.last_result = Some(value);
+    }
+
+    /// RPN `Enter`: commits input and duplicates `X` into `Y`, lifting the stack.
+    /// Next digit replaces `X` without lifting again (authentic HP / macOS RPN semantics).
+    pub fn rpn_enter(&mut self) {
+        if !self.rpn_enabled {
+            return;
+        }
+        self.rpn_commit_editing();
+        let x = self.rpn_stack[0];
+        self.rpn_push_value(x);
+        self.rpn_lift_on_digit = false;
+    }
+
+    /// RPN `x↔y`: swaps `X` and `Y`.
+    pub fn rpn_swap_xy(&mut self) {
+        if !self.rpn_enabled {
+            return;
+        }
+        self.rpn_commit_editing();
+        self.rpn_stack.swap(0, 1);
+        self.last_result = Some(self.rpn_stack[0]);
+    }
+
+    /// RPN `R↓`: rolls stack downward (`Y → X`, `Z → Y`, ..., `X → top`).
+    pub fn rpn_roll_down(&mut self) {
+        if !self.rpn_enabled {
+            return;
+        }
+        self.rpn_commit_editing();
+        let bottom = self.rpn_stack[0];
+        for i in 0..RPN_STACK_DEPTH - 1 {
+            self.rpn_stack[i] = self.rpn_stack[i + 1];
+        }
+        self.rpn_stack[RPN_STACK_DEPTH - 1] = bottom;
+        self.last_result = Some(self.rpn_stack[0]);
+    }
+
+    /// RPN `Drop`: discards `X`, pulling `Y → X`, `Z → Y`, etc.
+    pub fn rpn_drop(&mut self) {
+        if !self.rpn_enabled {
+            return;
+        }
+        self.rpn_editing = false;
+        self.expr.clear();
+        for i in 0..RPN_STACK_DEPTH - 1 {
+            self.rpn_stack[i] = self.rpn_stack[i + 1];
+        }
+        self.rpn_stack[RPN_STACK_DEPTH - 1] = CalcDecimal::ZERO;
+        self.last_result = Some(self.rpn_stack[0]);
     }
 
     /// True when the clear button must display `AC` (at initial `0` or right after `=`/error).
@@ -141,6 +331,16 @@ impl CalculatorEngine {
             return;
         }
         self.push_undo();
+        if self.rpn_enabled && !self.rpn_editing {
+            if self.rpn_lift_on_digit {
+                let x = self.rpn_stack[0];
+                self.rpn_push_value(x);
+            }
+            self.expr.clear();
+            self.rpn_editing = true;
+            self.rpn_lift_on_digit = false;
+            self.last_result = None;
+        }
         self.prepare_new_value_entry();
         self.expr.strip_leading_zero_if_lone();
         let _ = self.expr.push(Token::Digit(digit));
@@ -148,6 +348,16 @@ impl CalculatorEngine {
 
     pub fn input_decimal_point(&mut self) {
         self.push_undo();
+        if self.rpn_enabled && !self.rpn_editing {
+            if self.rpn_lift_on_digit {
+                let x = self.rpn_stack[0];
+                self.rpn_push_value(x);
+            }
+            self.expr.clear();
+            self.rpn_editing = true;
+            self.rpn_lift_on_digit = false;
+            self.last_result = None;
+        }
         self.prepare_new_value_entry();
         if self.expr.current_number_has_dot() {
             return;
@@ -160,12 +370,31 @@ impl CalculatorEngine {
 
     pub fn input_constant(&mut self, c: ConstKind) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_commit_editing();
+            self.rpn_push_value(c.value());
+            return;
+        }
         self.prepare_new_value_entry();
         let _ = self.expr.push(Token::Const(c));
     }
 
     pub fn input_binary(&mut self, op: BinaryOp) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_commit_editing();
+            let rhs = self.rpn_stack[0];
+            let lhs = self.rpn_stack[1];
+            let res = op.apply(lhs, rhs);
+            for i in 1..RPN_STACK_DEPTH - 1 {
+                self.rpn_stack[i] = self.rpn_stack[i + 1];
+            }
+            self.rpn_stack[RPN_STACK_DEPTH - 1] = CalcDecimal::ZERO;
+            self.rpn_stack[0] = res;
+            self.rpn_lift_on_digit = true;
+            self.last_result = Some(res);
+            return;
+        }
         self.promote_result_for_chaining();
         self.expr.close_superscript_if_open();
         if self.expr.is_empty() {
@@ -182,6 +411,12 @@ impl CalculatorEngine {
 
     pub fn input_unary(&mut self, f: UnaryFn) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_commit_editing();
+            self.rpn_stack[0] = f.apply(self.rpn_stack[0], self.angle_unit);
+            self.last_result = Some(self.rpn_stack[0]);
+            return;
+        }
         if let Some(res) = self.last_result {
             if res.is_finite() {
                 self.last_result = None;
@@ -205,6 +440,18 @@ impl CalculatorEngine {
 
     pub fn input_postfix(&mut self, p: PostfixOp) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_commit_editing();
+            let x = self.rpn_stack[0];
+            self.rpn_stack[0] = match p {
+                PostfixOp::Factorial => x.factorial(),
+                PostfixOp::Square => x * x,
+                PostfixOp::Cube => x * x * x,
+                PostfixOp::Percent => x / CalcDecimal::from_i64(100),
+            };
+            self.last_result = Some(self.rpn_stack[0]);
+            return;
+        }
         self.promote_result_for_chaining();
         if self.expr.is_empty() {
             let _ = self.expr.push(Token::Digit(0));
@@ -297,6 +544,14 @@ impl CalculatorEngine {
     /// `C` clears only the active expression, preserving memory and history.
     pub fn clear_entry(&mut self) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_editing = false;
+            self.rpn_lift_on_digit = false;
+            self.expr.clear();
+            self.rpn_stack[0] = CalcDecimal::ZERO;
+            self.last_result = Some(CalcDecimal::ZERO);
+            return;
+        }
         self.expr.clear();
         self.last_result = None;
         self.last_expr_display = None;
@@ -306,6 +561,14 @@ impl CalculatorEngine {
     /// `AC` clears expression, result, pending error, and repeat-`=` state (keeps memory/history).
     pub fn clear_all(&mut self) {
         self.push_undo();
+        if self.rpn_enabled {
+            self.rpn_editing = false;
+            self.rpn_lift_on_digit = false;
+            self.rpn_stack = [CalcDecimal::ZERO; RPN_STACK_DEPTH];
+            self.expr.clear();
+            self.last_result = Some(CalcDecimal::ZERO);
+            return;
+        }
         self.expr.clear();
         self.last_result = None;
         self.last_expr_display = None;
@@ -321,6 +584,10 @@ impl CalculatorEngine {
         use_thousands: bool,
         labels: &FnLabels<'_>,
     ) -> CalcDecimal {
+        if self.rpn_enabled {
+            self.rpn_enter();
+            return self.rpn_stack[0];
+        }
         self.push_undo();
         // Repeated `=`: apply the last binary operation onto the current finite result.
         if let (Some(cur), Some((op, rhs))) = (self.last_result, self.repeat_binary)
@@ -593,5 +860,67 @@ mod tests {
             eng.copy_result_text(Language::PtBr, true, None, &labels),
             "123.456.789.012.345.678.901.234.567.890"
         );
+    }
+
+    #[test]
+    fn scientific_memory_second_layer_rand_and_rpn_stack() {
+        let labels = FnLabels::for_language(Language::PtBr);
+        let mut eng = CalculatorEngine::new();
+        eng.mode = CalcMode::Scientific;
+
+        // Memory: m+ (10), m+ (5), m- (3), mr -> 12, mc -> 0
+        eng.input_digit(1);
+        eng.input_digit(0);
+        eng.memory_add();
+        assert!(eng.has_memory());
+        eng.clear_all();
+        eng.input_digit(5);
+        eng.memory_add();
+        eng.clear_all();
+        eng.input_digit(3);
+        eng.memory_sub();
+        eng.clear_all();
+        eng.memory_recall();
+        assert_eq!(eng.current_value(), CalcDecimal::from_i64(12));
+        eng.memory_clear();
+        assert!(!eng.has_memory());
+
+        // Rand in [0, 1)
+        eng.seed_rng(42);
+        let r = eng.input_random().to_f64();
+        assert!((0.0..1.0).contains(&r), "rand={r}");
+
+        // 2nd layer & inverse/log ops
+        eng.toggle_second_layer();
+        assert!(eng.second_layer);
+        eng.clear_all();
+        eng.input_unary(UnaryFn::Pow2);
+        eng.input_digit(3);
+        assert_eq!(eng.evaluate(100, Language::PtBr, true, &labels), CalcDecimal::from_i64(8));
+
+        eng.clear_all();
+        eng.input_digit(8);
+        eng.input_binary(BinaryOp::LogBase);
+        eng.input_digit(2);
+        assert_eq!(eng.evaluate(101, Language::PtBr, true, &labels), CalcDecimal::from_i64(3));
+
+        // RPN stack: 3 Enter 4 + => 7; 2 Enter 10 Swap => 2, 10; Roll down & Drop
+        eng.set_rpn_enabled(true);
+        eng.clear_all();
+        eng.input_digit(3);
+        eng.rpn_enter();
+        eng.input_digit(4);
+        eng.input_binary(BinaryOp::Add);
+        assert_eq!(eng.rpn_view().2, CalcDecimal::from_i64(7));
+        eng.input_digit(2);
+        eng.rpn_enter();
+        eng.input_digit(9);
+        eng.rpn_swap_xy();
+        assert_eq!(eng.rpn_view().2, CalcDecimal::from_i64(2));
+        assert_eq!(eng.rpn_view().1, CalcDecimal::from_i64(9));
+        eng.rpn_roll_down();
+        assert_eq!(eng.rpn_view().2, CalcDecimal::from_i64(9));
+        eng.rpn_drop();
+        assert_eq!(eng.rpn_view().2, CalcDecimal::from_i64(7));
     }
 }

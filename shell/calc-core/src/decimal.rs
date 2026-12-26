@@ -848,7 +848,18 @@ impl CalcDecimal {
         {
             return Self::UNDEFINED;
         }
-        self.ln().div(base.ln())
+        let approx = self.ln().div(base.ln());
+        if approx.is_finite() {
+            let f = approx.to_f64();
+            let rounded = f.round();
+            if (f - rounded).abs() < 1e-12 && rounded.abs() <= 1000.0 {
+                let k = rounded as i64;
+                if base.pow(Self::from_i64(k)) == self {
+                    return Self::from_i64(k);
+                }
+            }
+        }
+        approx
     }
 
     /// Exponential `e^self` split across `ln(10)` so values up to `10^999` never overflow `f64`.
