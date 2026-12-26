@@ -72,7 +72,7 @@ mod windows_app {
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, started_app, spawn_notify_activity, spawn_notify_calendar,
-        spawn_notify_media, spawn_notify_notes,
+        spawn_notify_calculator, spawn_notify_media, spawn_notify_notes,
         spawn_notify_finder, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_activity, spawn_open_or_launch_finder,
         spawn_open_recycle_bin,
@@ -3610,6 +3610,7 @@ mod windows_app {
                     // Calendar and Activity Monitor follow: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
                     spawn_notify_notes(appearance);
+                    spawn_notify_calculator(appearance);
                     spawn_notify_activity(appearance);
                     spawn_notify_media(appearance);
                     if let Some(desktop) = &main.desktop {

@@ -501,6 +501,79 @@ pub fn spawn_open_media(message: MediaMessage) {
         });
 }
 
+/// Opens Mako Calculator: forwards `message` to the running instance over its pipe
+/// (bringing it forward), or launches `mako-calculator.exe` from the Dock's own folder.
+pub fn spawn_open_calculator(message: shell_ipc::CalculatorMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-calculator".into())
+        .spawn(move || {
+            let pipe = shell_ipc::default_calculator_pipe_name();
+            if shell_ipc::send_calculator_message(&pipe, &message).is_ok() {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-calculator.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == shell_ipc::CalculatorMessage::Focus {
+                return;
+            }
+            let _ = once_it_listens(STARTS_WITHIN, || {
+                shell_ipc::send_calculator_message(&pipe, &message)
+            });
+        });
+}
+
+/// Opens Mako Notes: forwards `message` to the running instance over its pipe, or launches
+/// `mako-notes.exe` next to the calling executable and delivers `message` once listening.
+pub fn spawn_open_notes(message: shell_ipc::NotesMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-open-notes".into())
+        .spawn(move || {
+            let pipe = shell_ipc::default_notes_pipe_name();
+            if shell_ipc::send_notes_message(&pipe, &message).is_ok() {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-notes.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == shell_ipc::NotesMessage::Focus {
+                return;
+            }
+            let _ = once_it_listens(STARTS_WITHIN, || {
+                shell_ipc::send_notes_message(&pipe, &message)
+            });
+        });
+}
+
+static CALCULATOR_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+/// Tells an open Mako Calculator window that the appearance (theme, accent, glass, language) changed.
+pub fn spawn_notify_calculator(appearance: Appearance) {
+    tell_appearance(
+        &CALCULATOR_NOTE,
+        "mako-dock-calculator",
+        appearance,
+        |appearance| {
+            let message = shell_ipc::CalculatorMessage::AppearanceChanged { appearance };
+            shell_ipc::send_calculator_message(&shell_ipc::default_calculator_pipe_name(), &message)
+        },
+    );
+}
+
 /// The appearance Mako Media has not been told yet, and whether a worker is telling it.
 static MEDIA_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 

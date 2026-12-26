@@ -27,7 +27,7 @@ use mako_ui::{Canvas, TextCacheBudget, TextEngine, ThemeTokens};
 use shell_core::app_menus::AppMenu;
 use shell_core::i18n::calculator_strings_in;
 use shell_core::{Appearance, DockConfig, DockTheme, Language, ScreenRect};
-use shell_ipc::{CalculatorMessage, CalculatorMode};
+use shell_ipc::{CalculatorMessage, CalculatorMode, NotesMessage};
 use shell_ports::SystemFonts;
 
 use crate::app_kit::clipboard::SystemClipboard;
@@ -55,11 +55,11 @@ use self::layout::{
 };
 use self::menus::{
     CMD_CONV_CAT_BASE, CMD_CONV_REFRESH, CMD_CONV_UNIT_BASE, CMD_HIST_COPY_EXPR,
-    CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_MODE_BASIC, CMD_MODE_PROGRAMMER,
-    CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY, CMD_TOGGLE_CONVERT,
-    CMD_TOGGLE_RPN, CalcMenuAction, CalcMenuState, build_app_menus, convert_category_entries,
-    convert_unit_entries, history_context_entries, mode_menu_entries, open_calc_menu,
-    overflow_menu_entries, shortcut_card_lines,
+    CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_HIST_SEND_NOTES, CMD_MATH_NOTES, CMD_MODE_BASIC,
+    CMD_MODE_PROGRAMMER, CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY,
+    CMD_TOGGLE_CONVERT, CMD_TOGGLE_RPN, CalcMenuAction, CalcMenuState, build_app_menus,
+    convert_category_entries, convert_unit_entries, history_context_entries, mode_menu_entries,
+    open_calc_menu, overflow_menu_entries, shortcut_card_lines,
 };
 use self::rates::{CachedRates, RATES_FILE, load_rates_cache, spawn_refresh_thread};
 use self::scene::{CalcPalette, CalcScene, CalcView};
@@ -485,6 +485,29 @@ impl CalculatorApp {
                 cached.updated_unix_s,
             );
             ctx.request_full_redraw();
+        }
+    }
+
+    fn open_math_notes(&self, body: String) {
+        let title = calculator_strings_in(self.lang).mode_math_notes.to_string();
+        crate::tracker::spawn_open_notes(NotesMessage::CreateQuickNote { title, body });
+    }
+
+    fn current_expr_for_notes(&self) -> String {
+        let labels = FnLabels::for_language(self.lang);
+        let expr = self
+            .engine
+            .last_expr_display
+            .clone()
+            .unwrap_or_else(|| {
+                self.engine
+                    .expr
+                    .format_plain(self.lang, self.prefs.thousands_separator, &labels)
+            });
+        if expr.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{expr} =")
         }
     }
 
@@ -962,6 +985,7 @@ impl CalculatorApp {
                     Some(CMD_MODE_SCIENTIFIC) => self.set_mode(CalcMode::Scientific, ctx),
                     Some(CMD_MODE_PROGRAMMER) => self.set_mode(CalcMode::Programmer, ctx),
                     Some(CMD_TOGGLE_CONVERT) => self.toggle_convert(ctx),
+                    Some(CMD_MATH_NOTES) => self.open_math_notes(self.current_expr_for_notes()),
                     Some(CMD_TOGGLE_RPN) => self.toggle_rpn(ctx),
                     _ => {}
                 }
@@ -1046,6 +1070,12 @@ impl CalculatorApp {
                             && let Some(full) = entry.full_result(self.lang, self.prefs.thousands_separator)
                         {
                             SystemClipboard.set_text(&full);
+                        }
+                    }
+                    Some(CMD_HIST_SEND_NOTES) => {
+                        if let Some(entry) = self.engine.history.get(id) {
+                            let body = format!("{} =", entry.expr_plain);
+                            self.open_math_notes(body);
                         }
                     }
                     Some(CMD_HIST_DELETE) => {
@@ -1555,9 +1585,13 @@ impl CalcHostHandler for CalculatorApp {
             }
         }
 
-        // Ctrl+Alt+C toggles the bidirectional Convert overlay.
+        // Ctrl+Alt+C toggles the bidirectional Convert overlay; Ctrl+Alt+M opens Math Notes.
         if mods.ctrl && mods.alt && vk_code == VK_C {
             self.toggle_convert(ctx);
+            return true;
+        }
+        if mods.ctrl && mods.alt && vk_code == VK_M {
+            self.open_math_notes(self.current_expr_for_notes());
             return true;
         }
         // Preserve Alt+F4 and Alt+Space system shortcuts.
@@ -1885,7 +1919,7 @@ impl CalcHostHandler for CalculatorApp {
             }
             CalcMenuAction::SetMode(mode) => self.set_mode(mode, ctx),
             CalcMenuAction::ToggleConvert => self.toggle_convert(ctx),
-            CalcMenuAction::MathNotesPlaceholder => {}
+            CalcMenuAction::OpenMathNotes => self.open_math_notes(self.current_expr_for_notes()),
             CalcMenuAction::ToggleHistory => self.set_history_open(!self.prefs.history_open, ctx),
             CalcMenuAction::ToggleRpn => self.toggle_rpn(ctx),
             CalcMenuAction::ToggleBinaryPanel => self.toggle_binary_panel(ctx),

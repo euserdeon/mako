@@ -394,8 +394,9 @@ pub use tiling::{
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
     spawn_notify_activity, spawn_notify_calendar, spawn_notify_finder,
-    spawn_notify_finder_language, spawn_notify_media, spawn_notify_notes, spawn_notify_settings,
-    spawn_open_activity, spawn_open_calendar, spawn_open_media, spawn_tell_settings,
+    spawn_notify_finder_language, spawn_notify_calculator, spawn_notify_media, spawn_notify_notes,
+    spawn_notify_settings, spawn_open_activity, spawn_open_calculator, spawn_open_calendar,
+    spawn_open_media, spawn_open_notes, spawn_tell_settings,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
     spawn_show_in_finder_or_explorer,
 };
