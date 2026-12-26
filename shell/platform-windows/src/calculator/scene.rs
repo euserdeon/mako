@@ -609,6 +609,34 @@ impl CalcScene {
                             view.layout.rpn_enabled,
                         );
                     }
+                    SciKey::LnOrLogY if view.second_layer => {
+                        let base_sz = (13.0 * s).round();
+                        let sub_sz = (9.5 * s).round();
+                        let base_w = text.measure_width("log", FontFace::Regular, base_sz);
+                        let sub_w = text.measure_width("y", FontFace::Regular, sub_sz);
+                        let start_x = rect.center_x() - (base_w + sub_w) * 0.5;
+                        let baseline_y = rect.center_y() + base_sz * BASELINE_RATIO;
+                        let adv = text.draw_decorated_span(
+                            canvas,
+                            "log",
+                            start_x,
+                            baseline_y,
+                            FontFace::Regular,
+                            base_sz,
+                            fg,
+                            SpanDecoration::default(),
+                        );
+                        let _ = text.draw_decorated_span(
+                            canvas,
+                            "y",
+                            start_x + adv,
+                            baseline_y + base_sz * 0.22,
+                            FontFace::Regular,
+                            sub_sz,
+                            fg,
+                            SpanDecoration::default(),
+                        );
+                    }
                     other => {
                         let lbl = other.label(view.second_layer, view.angle_unit, view.lang);
                         let sz = if lbl.chars().count() >= 5 {

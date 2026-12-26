@@ -146,7 +146,7 @@ impl SciKey {
             Self::Sqrt => "²√x",
             Self::Cbrt => "³√x",
             Self::YRoot => "ʸ√x",
-            Self::LnOrLogY => if second { "logᵧ" } else { "ln" },
+            Self::LnOrLogY => if second { "logy" } else { "ln" },
             Self::Log10OrLog2 => if second { "log₂" } else { "log₁₀" },
             Self::Factorial => "x!",
             Self::Sin => if second { t.fn_asin } else { t.fn_sin },
@@ -460,8 +460,8 @@ impl CalcLayout {
         let disp_x = main_origin_x + (16.0 * scale).round();
         let disp_w = ((pane_w_dip - 32.0) * scale).round().max(1.0);
         let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if rpn_enabled {
-            let z_r = snap_rect(RectF::new(disp_x, (32.0 * scale).round(), disp_w, (16.0 * scale).round()));
-            let y_r = snap_rect(RectF::new(disp_x, (48.0 * scale).round(), disp_w, (18.0 * scale).round()));
+            let z_r = snap_rect(RectF::new(disp_x, (40.0 * scale).round(), disp_w, (14.0 * scale).round()));
+            let y_r = snap_rect(RectF::new(disp_x, (54.0 * scale).round(), disp_w, (16.0 * scale).round()));
             let pill_y = ((body_h_dip - PAD_DIP - (5.0 * if mt >= 0.5 { SCI_KEY_H_DIP } else { BASIC_KEY_SIZE_DIP } + 4.0 * if mt >= 0.5 { SCI_KEY_GAP_DIP } else { BASIC_KEY_GAP_DIP }) - 26.0) * scale).round();
             let pill_h = (20.0 * scale).round();
             let pill_w = (46.0 * scale).round();
@@ -482,7 +482,7 @@ impl CalcLayout {
                     )
                 })
                 .collect();
-            (Some(z_r), Some(y_r), 48.0, 68.0, pills)
+            (Some(z_r), Some(y_r), 54.0, 72.0, pills)
         } else {
             (None, None, 40.0, 58.0, Vec::new())
         };

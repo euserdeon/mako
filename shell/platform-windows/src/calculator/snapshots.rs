@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use calc_core::{
-    BinaryOp, CalcDecimal, CalcMode, CalculatorEngine, FnLabels, HistoryEntry, PostfixOp,
+    AngleUnit, BinaryOp, CalcDecimal, CalcMode, CalculatorEngine, ConstKind, FnLabels,
+    FormatOptions, HistoryEntry, PostfixOp,
 };
 use mako_chrome::WindowChromeState;
 use mako_ui::motion::{DampedSpring, MotionPreference};
@@ -19,7 +20,7 @@ use mako_ui::{Canvas, ThemeTokens};
 use shell_core::{GlassProfile, Language, ScreenRect};
 
 use super::layered_host::{shadow_margin_px, window_frame_size_px};
-use super::layout::{BasicKey, CalcHit, CalcLayout};
+use super::layout::{BasicKey, CalcHit, CalcLayout, RpnPill, SCI_KEY_W_DIP, SciKey};
 use super::scene::{CalcScene, CalcView};
 use super::{SIDEBAR_SPRING, build_compact_text_engine};
 use crate::glass_panels::render_compact_alert_cpu_bgra;
@@ -112,11 +113,32 @@ struct SnapshotOpts {
     dark: bool,
     scale: f32,
     sidebar_t: f32,
+    sci_mode_t: f32,
+    rpn_enabled: bool,
+    tooltip_key: Option<SciKey>,
     hovered: Option<CalcHit>,
     pressed: Option<CalcHit>,
     selected_history: Option<u64>,
     hover_key_amt: f32,
     press_key_amt: f32,
+}
+
+impl SnapshotOpts {
+    fn basic(dark: bool, scale: f32, sidebar_t: f32) -> Self {
+        Self {
+            dark,
+            scale,
+            sidebar_t,
+            sci_mode_t: 0.0,
+            rpn_enabled: false,
+            tooltip_key: None,
+            hovered: None,
+            pressed: None,
+            selected_history: None,
+            hover_key_amt: 0.0,
+            press_key_amt: 0.0,
+        }
+    }
 }
 
 fn render_snapshot(
@@ -128,9 +150,11 @@ fn render_snapshot(
     let lang = Language::PtBr;
     let labels = FnLabels::for_language(lang);
     let display = engine.display_state(lang, true, None, &labels);
-    let layout = CalcLayout::compute(
+    let layout = CalcLayout::compute_mode(
         opts.scale,
         opts.sidebar_t,
+        opts.sci_mode_t,
+        opts.rpn_enabled,
         entries,
         NOW_UNIX_S,
         0,
@@ -160,6 +184,25 @@ fn render_snapshot(
     chrome.on_focus_changed(true);
     let dirty = dirty_override.unwrap_or_else(|| vec![ScreenRect::new(0, 0, fw, fh)]);
 
+    let fmt_opts = FormatOptions {
+        lang,
+        use_thousands: true,
+        max_sig: 12,
+        fixed_decimals: None,
+        compact_history: false,
+    };
+    let (rpn_z_str, rpn_y_str) = if opts.rpn_enabled {
+        let (z, y, _) = engine.rpn_view();
+        (z.format(fmt_opts), y.format(fmt_opts))
+    } else {
+        (None, None)
+    };
+    let tooltip = opts.tooltip_key.and_then(|sk| {
+        let rect = layout.sci_keys.iter().find(|k| k.key == sk)?.rect;
+        let tip = sk.tooltip(engine.second_layer, lang)?;
+        Some((rect, tip))
+    });
+
     let press_fn = |k: BasicKey| {
         if opts.pressed == Some(CalcHit::Key(k)) {
             opts.press_key_amt
@@ -186,9 +229,9 @@ fn render_snapshot(
         angle_unit: engine.angle_unit,
         second_layer: engine.second_layer,
         has_memory: engine.has_memory(),
-        rpn_z: None,
-        rpn_y: None,
-        tooltip: None,
+        rpn_z: rpn_z_str.as_deref(),
+        rpn_y: rpn_y_str.as_deref(),
+        tooltip,
         focused_window: true,
         modal_open: false,
         hovered: opts.hovered,
@@ -237,50 +280,93 @@ fn calculator_snapshot() {
         std::fs::write(dir.join(name), png).expect("write png");
     };
 
-    save("basic_dark_1x.png", true, render_snapshot(&eng_230, &[], SnapshotOpts {
-        dark: true, scale: 1.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, None));
-    save("basic_light_1x.png", false, render_snapshot(&eng_230, &[], SnapshotOpts {
-        dark: false, scale: 1.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, None));
-    save("basic_dark_2x.png", true, render_snapshot(&eng_230, &[], SnapshotOpts {
-        dark: true, scale: 2.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, None));
+    save("basic_dark_1x.png", true, render_snapshot(&eng_230, &[], SnapshotOpts::basic(true, 1.0, 0.0), None));
+    save("basic_light_1x.png", false, render_snapshot(&eng_230, &[], SnapshotOpts::basic(false, 1.0, 0.0), None));
+    save("basic_dark_2x.png", true, render_snapshot(&eng_230, &[], SnapshotOpts::basic(true, 2.0, 0.0), None));
 
     let mut eng_hover = CalculatorEngine::new();
     eng_hover.input_digit(4);
     eng_hover.input_digit(2);
     eng_hover.input_binary(BinaryOp::Add);
     save("basic_dark_hover_pressed.png", true, render_snapshot(&eng_hover, &[], SnapshotOpts {
-        dark: true, scale: 2.0, sidebar_t: 0.0,
         hovered: Some(CalcHit::Key(BasicKey::Digit(7))),
         pressed: Some(CalcHit::Key(BasicKey::Equals)),
-        selected_history: None, hover_key_amt: 1.0, press_key_amt: 1.0,
+        hover_key_amt: 1.0,
+        press_key_amt: 1.0,
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
     }, None));
 
     let mut eng_30 = CalculatorEngine::new();
     for b in "123456789012345678901234567890".bytes() {
         eng_30.input_digit(b - b'0');
     }
-    save("basic_dark_overflow_30digits.png", true, render_snapshot(&eng_30, &[], SnapshotOpts {
-        dark: true, scale: 2.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, None));
+    save("basic_dark_overflow_30digits.png", true, render_snapshot(&eng_30, &[], SnapshotOpts::basic(true, 2.0, 0.0), None));
 
     save("basic_dark_history_1x.png", true, render_snapshot(&eng_230, &history, SnapshotOpts {
-        dark: true, scale: 1.0, sidebar_t: 1.0, hovered: None, pressed: None,
-        selected_history: Some(5), hover_key_amt: 0.0, press_key_amt: 0.0,
+        selected_history: Some(5),
+        ..SnapshotOpts::basic(true, 1.0, 1.0)
     }, None));
     save("basic_light_history_1x.png", false, render_snapshot(&eng_230, &history, SnapshotOpts {
-        dark: false, scale: 1.0, sidebar_t: 1.0, hovered: None, pressed: None,
-        selected_history: Some(5), hover_key_amt: 0.0, press_key_amt: 0.0,
+        selected_history: Some(5),
+        ..SnapshotOpts::basic(false, 1.0, 1.0)
     }, None));
     save("basic_dark_history_2x.png", true, render_snapshot(&eng_230, &history, SnapshotOpts {
-        dark: true, scale: 2.0, sidebar_t: 1.0, hovered: None, pressed: None,
-        selected_history: Some(5), hover_key_amt: 0.0, press_key_amt: 0.0,
+        selected_history: Some(5),
+        ..SnapshotOpts::basic(true, 2.0, 1.0)
+    }, None));
+
+    // Scientific 10x5 snapshots (`final.mp4`: `π×5²=78,53981634` + `Rad` button).
+    let mut eng_sci = CalculatorEngine::new();
+    eng_sci.mode = CalcMode::Scientific;
+    eng_sci.input_constant(ConstKind::Pi);
+    eng_sci.input_binary(BinaryOp::Mul);
+    eng_sci.input_digit(5);
+    eng_sci.input_postfix(PostfixOp::Square);
+    eng_sci.evaluate(NOW_UNIX_S - 30, Language::PtBr, true, &labels);
+
+    save("sci_dark_2x.png", true, render_snapshot(&eng_sci, &[], SnapshotOpts {
+        sci_mode_t: 1.0,
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+    save("sci_light_1x.png", false, render_snapshot(&eng_sci, &[], SnapshotOpts {
+        sci_mode_t: 1.0,
+        ..SnapshotOpts::basic(false, 1.0, 0.0)
+    }, None));
+    save("sci_dark_history_1x.png", true, render_snapshot(&eng_sci, &history, SnapshotOpts {
+        sci_mode_t: 1.0,
+        selected_history: Some(5),
+        ..SnapshotOpts::basic(true, 1.0, 1.0)
+    }, None));
+
+    let mut eng_second = eng_sci;
+    eng_second.set_second_layer(true);
+    eng_second.angle_unit = AngleUnit::Rad;
+    eng_second.memory_add();
+    save("sci_dark_second_2x.png", true, render_snapshot(&eng_second, &[], SnapshotOpts {
+        sci_mode_t: 1.0,
+        hovered: Some(CalcHit::SciKey(SciKey::Log10OrLog2)),
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+    save("sci_dark_tooltip_2x.png", true, render_snapshot(&eng_second, &[], SnapshotOpts {
+        sci_mode_t: 1.0,
+        tooltip_key: Some(SciKey::YRoot),
+        hovered: Some(CalcHit::SciKey(SciKey::YRoot)),
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+
+    // Basic RPN stack snapshot (`Z` / `Y` / `X` + `x↔y`, `R↓`, `Drop`, `Enter`).
+    let mut eng_rpn = CalculatorEngine::new();
+    eng_rpn.set_rpn_enabled(true);
+    eng_rpn.input_digit(4);
+    eng_rpn.input_digit(2);
+    eng_rpn.rpn_enter();
+    eng_rpn.input_digit(1);
+    eng_rpn.input_digit(0);
+    eng_rpn.rpn_enter();
+    eng_rpn.input_digit(3);
+    save("basic_dark_rpn_2x.png", true, render_snapshot(&eng_rpn, &[], SnapshotOpts {
+        rpn_enabled: true,
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
     }, None));
 
     // Render compact Liquid Glass delete confirmation alert matching `pasted-image-1.png`.
@@ -335,15 +421,9 @@ fn animations_settle_deterministically_for_zero_idle() {
 fn dirty_rect_matches_full_frame_pixel_for_pixel() {
     let mut eng = CalculatorEngine::new();
     eng.input_digit(7);
-    let (fw, fh, full) = render_snapshot(&eng, &[], SnapshotOpts {
-        dark: true, scale: 1.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, None);
+    let (fw, fh, full) = render_snapshot(&eng, &[], SnapshotOpts::basic(true, 1.0, 0.0), None);
     let sub_rect = ScreenRect::new(32, 160, 120, 120);
-    let (_, _, partial) = render_snapshot(&eng, &[], SnapshotOpts {
-        dark: true, scale: 1.0, sidebar_t: 0.0, hovered: None, pressed: None,
-        selected_history: None, hover_key_amt: 0.0, press_key_amt: 0.0,
-    }, Some(vec![sub_rect]));
+    let (_, _, partial) = render_snapshot(&eng, &[], SnapshotOpts::basic(true, 1.0, 0.0), Some(vec![sub_rect]));
 
     for y in sub_rect.y..sub_rect.bottom().min(fh as i32) {
         for x in sub_rect.x..sub_rect.right().min(fw as i32) {
@@ -361,4 +441,48 @@ fn compact_text_engine_keeps_zero_emoji_cache_and_lazy_mono() {
     assert!(ascii_n <= 12, "ascii tables exceeded compact cap: {ascii_n}");
     assert!(glyph_n <= 256, "glyph cache exceeded compact cap: {glyph_n}");
     assert_eq!(cluster_n, 0, "calculator must never populate cluster/emoji cache");
+}
+
+#[test]
+fn every_scientific_label_fits_in_all_6_languages() {
+    let mut text = build_compact_text_engine();
+    for scale in [1.0f32, 2.0] {
+        let max_key_w = (SCI_KEY_W_DIP - 6.0) * scale;
+        let max_pill_w = 42.0 * scale;
+        for lang in Language::ALL {
+            for second in [false, true] {
+                for angle in [AngleUnit::Deg, AngleUnit::Rad] {
+                    for row in &SciKey::GRID {
+                        for &key in row {
+                            if matches!(key, SciKey::Basic(_)) {
+                                continue;
+                            }
+                            let lbl = key.label(second, angle, lang);
+                            assert!(!lbl.is_empty(), "{key:?} empty in {lang:?}");
+                            let sz = if lbl.chars().count() >= 5 {
+                                (11.5 * scale).round()
+                            } else if lbl.chars().count() >= 4 {
+                                (12.5 * scale).round()
+                            } else {
+                                (14.0 * scale).round()
+                            };
+                            let w = text.measure_width(lbl, mako_ui::FontFace::Regular, sz);
+                            assert!(
+                                w <= max_key_w,
+                                "label {lbl:?} ({key:?}, {lang:?}, 2nd={second}, scale={scale}) width {w:.1} > {max_key_w:.1}"
+                            );
+                        }
+                    }
+                }
+            }
+            for pill in RpnPill::ALL {
+                let lbl = pill.label(lang);
+                let w = text.measure_width(lbl, mako_ui::FontFace::Semibold, (10.5 * scale).round());
+                assert!(
+                    w <= max_pill_w,
+                    "pill {lbl:?} ({pill:?}, {lang:?}, scale={scale}) width {w:.1} > {max_pill_w:.1}"
+                );
+            }
+        }
+    }
 }
