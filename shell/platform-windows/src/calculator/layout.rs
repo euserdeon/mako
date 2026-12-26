@@ -1,7 +1,7 @@
 //! DIP-space geometry, pixel snapping, hit-testing, header relocation, and Tab order
 //! for Mako Calculator (Basic 4×5 + floating History sidebar).
 
-use calc_core::{AngleUnit, BinaryOp, HistoryBucket, HistoryEntry};
+use calc_core::{AngleUnit, BinaryOp, HistoryBucket, HistoryEntry, ProgBase, ProgOp};
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout, WindowCapabilities};
 use mako_ui::geom::{RectF, snap_rect};
 use shell_core::Language;
@@ -13,6 +13,24 @@ pub(crate) const BASIC_WIDTH_DIP: f32 = 232.0;
 pub(crate) const BASIC_HEIGHT_DIP: f32 = 378.0;
 /// Outer body width of the Scientific 10×5 calculator (DIPs): `12 + 10×50 + 9×7 + 5 + 12 = 592`.
 pub(crate) const SCI_WIDTH_DIP: f32 = 592.0;
+/// Outer body width of the Programmer 7×6 calculator (DIPs).
+pub(crate) const PROG_WIDTH_DIP: f32 = 516.0;
+/// Outer body height of the Programmer 7×6 calculator without binary panel (DIPs).
+pub(crate) const PROG_HEIGHT_DIP: f32 = 456.0;
+/// Extra height added when the 64-bit interactive binary panel is visible (DIPs).
+pub(crate) const PROG_BINARY_EXTRA_H_DIP: f32 = 70.0;
+/// Programmer capsule key width (DIPs).
+pub(crate) const PROG_KEY_W_DIP: f32 = 58.0;
+/// Programmer capsule key height (DIPs).
+pub(crate) const PROG_KEY_H_DIP: f32 = 36.0;
+/// Horizontal/vertical gap between adjacent Programmer keys (DIPs).
+pub(crate) const PROG_KEY_GAP_DIP: f32 = 7.0;
+/// Extra visual gap between bitwise | hex+digits | shift+operators groups (DIPs).
+pub(crate) const PROG_GROUP_GAP_DIP: f32 = 16.0;
+/// Full capsule corner radius for Programmer keys (DIPs).
+pub(crate) const PROG_KEY_RADIUS_DIP: f32 = 18.0;
+/// Height of the 64-bit interactive binary grid panel (DIPs).
+pub(crate) const PROG_BINARY_PANEL_H_DIP: f32 = 64.0;
 /// Scientific capsule key width (DIPs).
 pub(crate) const SCI_KEY_W_DIP: f32 = 50.0;
 /// Scientific capsule key height (DIPs).
@@ -272,7 +290,140 @@ impl BasicKey {
     ];
 }
 
-/// Every interactive target in the Basic + History calculator window.
+/// Compact control toggles inside the Programmer toolbar strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ProgToggle {
+    Not,
+    Negate,
+    WordSize,
+    Signed,
+    CharView,
+    BinaryPanel,
+}
+
+/// Logical key identity covering every cell in the Programmer 7×6 grid (`mako-calculator-spec.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ProgKey {
+    Op(ProgOp),
+    Digit(u8),
+    Backspace,
+    Clear,
+    LParen,
+    RParen,
+    ShiftLeft1,
+    ShiftRight1,
+    RotateLeft,
+    RotateRight,
+    TwosComp,
+    OnesComp,
+    ByteFlip,
+    WordFlip,
+    AppendFF,
+    Append00,
+    Equals,
+}
+
+#[allow(dead_code)] // Consumed by scene.rs / mod.rs in Commit 4.3.
+impl ProgKey {
+    pub(crate) const fn role(self) -> KeyRole {
+        match self {
+            Self::Digit(_) => KeyRole::Digit,
+            Self::Backspace | Self::Clear | Self::LParen | Self::RParen => KeyRole::Utility,
+            Self::Op(ProgOp::Div | ProgOp::Mul | ProgOp::Sub | ProgOp::Add | ProgOp::Mod)
+            | Self::Equals => KeyRole::Operator,
+            _ => KeyRole::Scientific,
+        }
+    }
+
+    pub(crate) const fn is_enabled(self, base: ProgBase) -> bool {
+        match self {
+            Self::Digit(d) => (d as u64) < calc_core::ProgrammerState::radix(base),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn label(self, clear_is_ac: bool, lang: Language) -> &'static str {
+        let t = calculator_strings_in(lang);
+        match self {
+            Self::Op(op) => op.symbol(),
+            Self::Digit(d) => match d {
+                0 => "0",
+                1 => "1",
+                2 => "2",
+                3 => "3",
+                4 => "4",
+                5 => "5",
+                6 => "6",
+                7 => "7",
+                8 => "8",
+                9 => "9",
+                10 => "A",
+                11 => "B",
+                12 => "C",
+                13 => "D",
+                14 => "E",
+                _ => "F",
+            },
+            Self::Backspace => "⌫",
+            Self::Clear => if clear_is_ac { "AC" } else { "C" },
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::ShiftLeft1 => "<<",
+            Self::ShiftRight1 => ">>",
+            Self::RotateLeft => "RoL",
+            Self::RotateRight => "RoR",
+            Self::TwosComp => "2's",
+            Self::OnesComp => "1's",
+            Self::ByteFlip => t.prog_byte_flip,
+            Self::WordFlip => t.prog_word_flip,
+            Self::AppendFF => "FF",
+            Self::Append00 => "00",
+            Self::Equals => "=",
+        }
+    }
+
+    pub(crate) const GRID: [[Self; 7]; 6] = [
+        [
+            Self::Op(ProgOp::And), Self::Op(ProgOp::Or), Self::Backspace, Self::Clear,
+            Self::LParen, Self::RParen, Self::Op(ProgOp::Div),
+        ],
+        [
+            Self::Op(ProgOp::Nor), Self::Op(ProgOp::Xor), Self::Digit(0xD), Self::Digit(0xE),
+            Self::Digit(0xF), Self::ShiftLeft1, Self::Op(ProgOp::Mul),
+        ],
+        [
+            Self::RotateLeft, Self::RotateRight, Self::Digit(0xA), Self::Digit(0xB),
+            Self::Digit(0xC), Self::ShiftRight1, Self::Op(ProgOp::Sub),
+        ],
+        [
+            Self::TwosComp, Self::OnesComp, Self::Digit(7), Self::Digit(8),
+            Self::Digit(9), Self::Op(ProgOp::ShiftLeft), Self::Op(ProgOp::Add),
+        ],
+        [
+            Self::ByteFlip, Self::WordFlip, Self::Digit(4), Self::Digit(5),
+            Self::Digit(6), Self::Op(ProgOp::ShiftRight), Self::Op(ProgOp::Mod),
+        ],
+        [
+            Self::AppendFF, Self::Append00, Self::Digit(1), Self::Digit(2),
+            Self::Digit(3), Self::Digit(0), Self::Equals,
+        ],
+    ];
+}
+
+/// Geometry belonging strictly to the Programmer mode (`516×456` / `516×526` DIP).
+#[allow(dead_code)] // Consumed by scene.rs / mod.rs in Commit 4.3.
+#[derive(Debug, Clone)]
+pub(crate) struct ProgLayout {
+    pub(crate) base_rows: [(ProgBase, RectF); 4],
+    pub(crate) toggles: [(ProgToggle, RectF); 6],
+    pub(crate) char_badge_rect: RectF,
+    pub(crate) binary_panel: Option<RectF>,
+    /// Bit rects ordered from MSB (`63`) down to LSB (`0`).
+    pub(crate) bits: Vec<(u8, RectF)>,
+    pub(crate) keys: Vec<(ProgKey, RectF, f32)>,
+}
+
+/// Every interactive target in the Basic, Scientific, Programmer, and History views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CalcHit {
     Close,
@@ -285,6 +436,10 @@ pub(crate) enum CalcHit {
     Key(BasicKey),
     SciKey(SciKey),
     RpnPill(RpnPill),
+    ProgKey(ProgKey),
+    ProgBase(ProgBase),
+    ProgToggle(ProgToggle),
+    ProgBit(u8),
     Display,
     HistoryRow(u64),
 }
@@ -346,6 +501,7 @@ pub(crate) struct CalcLayout {
     pub(crate) rpn_pills: Vec<(RpnPill, RectF)>,
     pub(crate) keys: [KeyRect; 20],
     pub(crate) sci_keys: Vec<SciKeyRect>,
+    pub(crate) prog: Option<ProgLayout>,
     pub(crate) rpn_enabled: bool,
 }
 
@@ -361,10 +517,12 @@ impl CalcLayout {
         history_scroll_px: f32,
         lang: Language,
     ) -> Self {
-        Self::compute_mode(
+        Self::compute_all(
             scale,
             sidebar_t,
             0.0,
+            false,
+            false,
             false,
             entries,
             now_unix_s,
@@ -388,13 +546,52 @@ impl CalcLayout {
         history_scroll_px: f32,
         lang: Language,
     ) -> Self {
+        Self::compute_all(
+            scale,
+            sidebar_t,
+            sci_mode_t,
+            false,
+            false,
+            rpn_enabled,
+            entries,
+            now_unix_s,
+            utc_offset_secs,
+            history_scroll_px,
+            lang,
+        )
+    }
+
+    /// Full layout builder covering Basic, Scientific, Programmer (with optional 64-bit binary
+    /// grid), RPN stack, and floating History sidebar.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_all(
+        scale: f32,
+        sidebar_t: f32,
+        sci_mode_t: f32,
+        prog_mode: bool,
+        prog_show_binary: bool,
+        rpn_enabled: bool,
+        entries: &[HistoryEntry],
+        now_unix_s: i64,
+        utc_offset_secs: i32,
+        history_scroll_px: f32,
+        lang: Language,
+    ) -> Self {
         let _ = lang;
         let t = sidebar_t.clamp(0.0, 1.0);
         let mt = sci_mode_t.clamp(0.0, 1.0);
-        let pane_w_dip = BASIC_WIDTH_DIP + (SCI_WIDTH_DIP - BASIC_WIDTH_DIP) * mt;
+        let pane_w_dip = if prog_mode {
+            PROG_WIDTH_DIP
+        } else {
+            BASIC_WIDTH_DIP + (SCI_WIDTH_DIP - BASIC_WIDTH_DIP) * mt
+        };
         let body_w_dip = pane_w_dip + SIDEBAR_SPAN_DIP * t;
-        let rpn_extra = if rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
-        let body_h_dip = BASIC_HEIGHT_DIP + rpn_extra;
+        let rpn_extra = if !prog_mode && rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+        let body_h_dip = if prog_mode {
+            PROG_HEIGHT_DIP + if prog_show_binary { PROG_BINARY_EXTRA_H_DIP } else { 0.0 }
+        } else {
+            BASIC_HEIGHT_DIP + rpn_extra
+        };
         let bw = (body_w_dip * scale).round();
         let bh = (body_h_dip * scale).round();
         let body_rect = RectF::new(0.0, 0.0, bw, bh);
@@ -459,7 +656,9 @@ impl CalcLayout {
         // Display band inside the active Basic / Scientific pane (shifted for RPN when enabled).
         let disp_x = main_origin_x + (16.0 * scale).round();
         let disp_w = ((pane_w_dip - 32.0) * scale).round().max(1.0);
-        let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if rpn_enabled {
+        let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if prog_mode {
+            (None, None, 38.0, 54.0, Vec::new())
+        } else if rpn_enabled {
             let z_r = snap_rect(RectF::new(disp_x, (40.0 * scale).round(), disp_w, (14.0 * scale).round()));
             let y_r = snap_rect(RectF::new(disp_x, (54.0 * scale).round(), disp_w, (16.0 * scale).round()));
             let pill_y = ((body_h_dip - PAD_DIP - (5.0 * if mt >= 0.5 { SCI_KEY_H_DIP } else { BASIC_KEY_SIZE_DIP } + 4.0 * if mt >= 0.5 { SCI_KEY_GAP_DIP } else { BASIC_KEY_GAP_DIP }) - 26.0) * scale).round();
@@ -498,7 +697,7 @@ impl CalcLayout {
             disp_w,
             (42.0 * scale).round(),
         ));
-        let angle_badge_rect = (mt >= 0.5).then(|| {
+        let angle_badge_rect = (!prog_mode && mt >= 0.5).then(|| {
             snap_rect(RectF::new(
                 disp_x,
                 (primary_display.bottom() - 16.0 * scale).round(),
@@ -530,7 +729,7 @@ impl CalcLayout {
         let keys: [KeyRect; 20] = keys.try_into().expect("Basic 4x5 grid always has 20 keys");
 
         // 10×5 Scientific capsule grid (`final.mp4`).
-        let sci_keys = if mt >= 0.5 {
+        let sci_keys = if !prog_mode && mt >= 0.5 {
             let sci_top_dip = body_h_dip - PAD_DIP - (5.0 * SCI_KEY_H_DIP + 4.0 * SCI_KEY_GAP_DIP);
             let mut list = Vec::with_capacity(50);
             for (r, row) in SciKey::GRID.iter().enumerate() {
@@ -558,6 +757,124 @@ impl CalcLayout {
         } else {
             Vec::new()
         };
+
+        // Programmer 7×6 capsule grid + 2×2 Base readouts + Control strip + optional 64-bit panel.
+        let prog = prog_mode.then(|| {
+            let char_badge_rect = snap_rect(RectF::new(
+                (main_x_dip + 16.0) * scale,
+                60.0 * scale,
+                92.0 * scale,
+                24.0 * scale,
+            ));
+
+            let half_w = (pane_w_dip - PAD_DIP * 2.0 - 8.0) * 0.5;
+            let base_rows = [
+                (
+                    ProgBase::Hex,
+                    snap_rect(RectF::new((main_x_dip + PAD_DIP) * scale, 98.0 * scale, half_w * scale, 24.0 * scale)),
+                ),
+                (
+                    ProgBase::Dec,
+                    snap_rect(RectF::new((main_x_dip + PAD_DIP + half_w + 8.0) * scale, 98.0 * scale, half_w * scale, 24.0 * scale)),
+                ),
+                (
+                    ProgBase::Oct,
+                    snap_rect(RectF::new((main_x_dip + PAD_DIP) * scale, 126.0 * scale, half_w * scale, 24.0 * scale)),
+                ),
+                (
+                    ProgBase::Bin,
+                    snap_rect(RectF::new((main_x_dip + PAD_DIP + half_w + 8.0) * scale, 126.0 * scale, half_w * scale, 24.0 * scale)),
+                ),
+            ];
+
+            let widths = [46.0f32, 38.0, 56.0, 96.0, 78.0, 114.0];
+            let toggle_kinds = [
+                ProgToggle::Not,
+                ProgToggle::Negate,
+                ProgToggle::WordSize,
+                ProgToggle::Signed,
+                ProgToggle::CharView,
+                ProgToggle::BinaryPanel,
+            ];
+            let total_tw: f32 = widths.iter().sum::<f32>() + 5.0 * 6.0;
+            let mut tx = main_x_dip + PAD_DIP + ((pane_w_dip - PAD_DIP * 2.0 - total_tw) * 0.5).max(0.0);
+            let mut toggles_vec = Vec::with_capacity(6);
+            for (kind, w_dip) in toggle_kinds.into_iter().zip(widths) {
+                toggles_vec.push((
+                    kind,
+                    snap_rect(RectF::new(tx * scale, 160.0 * scale, w_dip * scale, 24.0 * scale)),
+                ));
+                tx += w_dip + 6.0;
+            }
+            let toggles: [(ProgToggle, RectF); 6] =
+                toggles_vec.try_into().expect("Programmer toggle strip always has 6 items");
+
+            let (binary_panel, bits) = if prog_show_binary {
+                let panel = snap_rect(RectF::new(
+                    (main_x_dip + PAD_DIP) * scale,
+                    191.0 * scale,
+                    (pane_w_dip - PAD_DIP * 2.0) * scale,
+                    PROG_BINARY_PANEL_H_DIP * scale,
+                ));
+                let cell_w = 12.5f32;
+                let cell_h = 17.0f32;
+                let nibble_gap = 8.0f32;
+                let bit_gap = 0.5f32;
+                let row_span = 32.0 * cell_w + 7.0 * nibble_gap + 24.0 * bit_gap;
+                let start_x_dip = main_x_dip + (pane_w_dip - row_span) * 0.5;
+                let mut bit_rects = Vec::with_capacity(64);
+                for row_idx in 0..2 {
+                    let y_dip = if row_idx == 0 { 197.0 } else { 226.0 };
+                    let mut x_dip = start_x_dip;
+                    for col in 0..32 {
+                        let bit = (63 - row_idx * 32 - col) as u8;
+                        bit_rects.push((
+                            bit,
+                            snap_rect(RectF::new(x_dip * scale, y_dip * scale, cell_w * scale, cell_h * scale)),
+                        ));
+                        x_dip += cell_w + if col % 4 == 3 { nibble_gap } else { bit_gap };
+                    }
+                }
+                (Some(panel), bit_rects)
+            } else {
+                (None, Vec::new())
+            };
+
+            let grid_w_dip = 7.0 * PROG_KEY_W_DIP + 6.0 * PROG_KEY_GAP_DIP + 2.0 * PROG_GROUP_GAP_DIP;
+            let grid_x0_dip = main_x_dip + (pane_w_dip - grid_w_dip) * 0.5;
+            let grid_top_dip = body_h_dip - PAD_DIP - (6.0 * PROG_KEY_H_DIP + 5.0 * PROG_KEY_GAP_DIP);
+            let mut pkeys = Vec::with_capacity(42);
+            for (r, row) in ProgKey::GRID.iter().enumerate() {
+                for (c, &key) in row.iter().enumerate() {
+                    let group_extra = if c >= 6 {
+                        PROG_GROUP_GAP_DIP * 2.0
+                    } else if c >= 2 {
+                        PROG_GROUP_GAP_DIP
+                    } else {
+                        0.0
+                    };
+                    let x_dip = grid_x0_dip
+                        + c as f32 * (PROG_KEY_W_DIP + PROG_KEY_GAP_DIP)
+                        + group_extra;
+                    let y_dip = grid_top_dip + r as f32 * (PROG_KEY_H_DIP + PROG_KEY_GAP_DIP);
+                    let rect = snap_rect(RectF::new(
+                        x_dip * scale,
+                        y_dip * scale,
+                        PROG_KEY_W_DIP * scale,
+                        PROG_KEY_H_DIP * scale,
+                    ));
+                    pkeys.push((key, rect, PROG_KEY_RADIUS_DIP * scale));
+                }
+            }
+            ProgLayout {
+                base_rows,
+                toggles,
+                char_badge_rect,
+                binary_panel,
+                bits,
+                keys: pkeys,
+            }
+        });
 
         // History list items (only laid out when sidebar is visible).
         let (sidebar_list_rect, history_items, history_content_h, history_max_scroll) =
@@ -642,7 +959,8 @@ impl CalcLayout {
             rpn_pills,
             keys,
             sci_keys,
-            rpn_enabled,
+            prog,
+            rpn_enabled: !prog_mode && rpn_enabled,
         }
     }
 
@@ -696,7 +1014,28 @@ impl CalcLayout {
                 return Some(CalcHit::RpnPill(pill));
             }
         }
-        if !self.sci_keys.is_empty() {
+        if let Some(prog) = &self.prog {
+            for &(base, rect) in &prog.base_rows {
+                if rect.contains(x, y) {
+                    return Some(CalcHit::ProgBase(base));
+                }
+            }
+            for &(tog, rect) in &prog.toggles {
+                if rect.contains(x, y) {
+                    return Some(CalcHit::ProgToggle(tog));
+                }
+            }
+            for &(bit, rect) in &prog.bits {
+                if rect.contains(x, y) {
+                    return Some(CalcHit::ProgBit(bit));
+                }
+            }
+            for &(key, rect, _) in &prog.keys {
+                if rect.contains(x, y) {
+                    return Some(CalcHit::ProgKey(key));
+                }
+            }
+        } else if !self.sci_keys.is_empty() {
             for k in &self.sci_keys {
                 if k.rect.contains(x, y) {
                     return Some(CalcHit::SciKey(k.key));
@@ -747,7 +1086,17 @@ impl CalcLayout {
         for &(pill, _) in &self.rpn_pills {
             order.push(CalcHit::RpnPill(pill));
         }
-        if !self.sci_keys.is_empty() {
+        if let Some(prog) = &self.prog {
+            for &(base, _) in &prog.base_rows {
+                order.push(CalcHit::ProgBase(base));
+            }
+            for &(tog, _) in &prog.toggles {
+                order.push(CalcHit::ProgToggle(tog));
+            }
+            for &(key, _, _) in &prog.keys {
+                order.push(CalcHit::ProgKey(key));
+            }
+        } else if !self.sci_keys.is_empty() {
             for row in &SciKey::GRID {
                 for &key in row {
                     order.push(CalcHit::SciKey(key));
@@ -851,5 +1200,43 @@ mod tests {
         assert_eq!((rpn.body_rect.width, rpn.body_rect.height), (232.0, 424.0));
         assert_eq!(rpn.rpn_pills.len(), 3);
         assert!(rpn.rpn_z_rect.is_some() && rpn.rpn_y_rect.is_some());
+    }
+
+    #[test]
+    fn programmer_7x6_and_64bit_binary_dimensions_match_spec_exact() {
+        let compact = CalcLayout::compute_all(
+            1.0, 0.0, 0.0, true, false, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
+        );
+        assert_eq!((compact.body_rect.width, compact.body_rect.height), (516.0, 456.0));
+        let p = compact.prog.as_ref().unwrap();
+        assert_eq!(p.keys.len(), 42);
+        assert!(p.binary_panel.is_none());
+        assert_eq!(p.keys[0].1.x, 18.0);
+        assert_eq!(p.keys[6].1.right(), 498.0);
+        assert_eq!(p.keys[2].1.x - p.keys[1].1.right(), PROG_KEY_GAP_DIP + PROG_GROUP_GAP_DIP);
+        assert_eq!(p.keys[6].1.x - p.keys[5].1.right(), PROG_KEY_GAP_DIP + PROG_GROUP_GAP_DIP);
+        // Header + 4 bases + 6 toggles + 42 keys = 54 tab stops.
+        assert_eq!(compact.tab_order().len(), 54);
+
+        let with_bin = CalcLayout::compute_all(
+            1.0, 0.0, 0.0, true, true, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
+        );
+        assert_eq!((with_bin.body_rect.width, with_bin.body_rect.height), (516.0, 526.0));
+        let pb = with_bin.prog.as_ref().unwrap();
+        assert_eq!(pb.bits.len(), 64);
+        assert!(pb.binary_panel.is_some());
+        let (bit63, r63) = pb.bits[0];
+        assert_eq!(bit63, 63);
+        assert_eq!(with_bin.hit_test(r63.center_x(), r63.center_y()), Some(CalcHit::ProgBit(63)));
+        let (bit0, r0) = pb.bits[63];
+        assert_eq!(bit0, 0);
+        assert_eq!(with_bin.hit_test(r0.center_x(), r0.center_y()), Some(CalcHit::ProgBit(0)));
+
+        // Out-of-base key gating.
+        assert!(ProgKey::Digit(0xF).is_enabled(ProgBase::Hex));
+        assert!(!ProgKey::Digit(0xA).is_enabled(ProgBase::Dec));
+        assert!(!ProgKey::Digit(8).is_enabled(ProgBase::Oct));
+        assert!(!ProgKey::Digit(2).is_enabled(ProgBase::Bin));
+        assert!(ProgKey::Digit(1).is_enabled(ProgBase::Bin));
     }
 }

@@ -13,7 +13,7 @@ use crate::prefs::{CharView, ProgBase, WordSize};
 pub const MAX_PROG_STACK: usize = 16;
 
 /// Binary operators supported inside Programmer mode (with C-like precedence).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProgOp {
     Or,
     Nor,

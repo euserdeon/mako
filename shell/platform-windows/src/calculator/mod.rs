@@ -894,7 +894,11 @@ impl CalculatorApp {
                     ctx.request_full_redraw();
                 }
             }
-            CalcHit::Display => {}
+            CalcHit::Display
+            | CalcHit::ProgKey(_)
+            | CalcHit::ProgBase(_)
+            | CalcHit::ProgToggle(_)
+            | CalcHit::ProgBit(_) => {}
         }
     }
 }
