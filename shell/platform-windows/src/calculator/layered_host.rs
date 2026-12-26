@@ -371,6 +371,10 @@ pub(crate) trait CalcHostHandler {
     fn on_settings_changed(&mut self, ctx: &mut CalcHostCtx<'_>);
     fn on_close_requested(&mut self, ctx: &mut CalcHostCtx<'_>) -> bool;
     fn on_idle_release(&mut self);
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn on_deadline(&mut self, _now: Instant, _ctx: &mut CalcHostCtx<'_>) {}
     fn hit_test_body(&self, x: f32, y: f32) -> CalcHitZone;
     fn cursor_for_body(&self, x: f32, y: f32) -> CalcCursor;
     fn step_animations(&mut self, now: Instant) -> bool;
@@ -687,10 +691,13 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
         let wait_dur = if state.idle.animating {
             Some(display_period(state.body_screen_rect()))
         } else {
-            state
-                .idle
-                .next_deadline()
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            let host_dl = state.idle.next_deadline();
+            let handler_dl = state.handler.next_deadline();
+            match (host_dl, handler_dl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
         };
 
         if let (Some(dur), Some(timer_h)) = (wait_dur, timer) {
@@ -718,12 +725,16 @@ pub(crate) fn run_layered_calc_window<H: CalcHostHandler + 'static>(
                     DispatchMessageW(&msg);
                 }
             }
-            if woke == WAIT_OBJECT_0 && state.idle.animating && !state.idle.minimized {
+            if woke == WAIT_OBJECT_0 && !state.idle.minimized {
                 let tick_now = Instant::now();
-                let still = state.handler.step_animations(tick_now);
-                state.idle.set_animating(still, tick_now);
-                if still || state.needs_present {
-                    state.present(false);
+                if state.idle.animating {
+                    let still = state.handler.step_animations(tick_now);
+                    state.idle.set_animating(still, tick_now);
+                    if still || state.needs_present {
+                        state.present(false);
+                    }
+                } else {
+                    state.with_handler(|h, ctx| h.on_deadline(tick_now, ctx));
                 }
             }
         } else {

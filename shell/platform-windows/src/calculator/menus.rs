@@ -25,6 +25,7 @@ pub(crate) const CMD_HIST_DELETE: u32 = 13;
 
 pub(crate) const CMD_OVERFLOW_HISTORY: u32 = 20;
 pub(crate) const CMD_OVERFLOW_CLEAR_ALL: u32 = 21;
+pub(crate) const CMD_TOGGLE_RPN: u32 = 22;
 
 /// Builds the Mode selector entries (`Basic`, `Scientific`, `Programmer`, `Convert`, `Math Notes`).
 /// Modes arriving in Etapas 3–5 remain visibly dimmed until implemented.
@@ -32,6 +33,7 @@ pub(crate) fn mode_menu_entries(
     lang: Language,
     active_mode: CalcMode,
     convert_enabled: bool,
+    rpn_enabled: bool,
 ) -> Vec<GlassMenuEntry> {
     let t = calculator_strings_in(lang);
     vec![
@@ -49,9 +51,9 @@ pub(crate) fn mode_menu_entries(
             label: t.mode_scientific.to_string(),
             icon: GlassMenuIcon::None,
             shortcut_text: Some("Ctrl+2".to_string()),
-            checked: active_mode == CalcMode::Scientific,
+            checked: active_mode == CalcMode::Scientific && !convert_enabled,
             destructive: false,
-            enabled: false,
+            enabled: true,
         },
         GlassMenuEntry::Item {
             id: CMD_MODE_PROGRAMMER,
@@ -80,6 +82,16 @@ pub(crate) fn mode_menu_entries(
             checked: false,
             destructive: false,
             enabled: false,
+        },
+        GlassMenuEntry::Separator,
+        GlassMenuEntry::Item {
+            id: CMD_TOGGLE_RPN,
+            label: t.mode_rpn.to_string(),
+            icon: GlassMenuIcon::None,
+            shortcut_text: Some("Ctrl+R".to_string()),
+            checked: rpn_enabled,
+            destructive: false,
+            enabled: active_mode != CalcMode::Programmer && !convert_enabled,
         },
     ]
 }

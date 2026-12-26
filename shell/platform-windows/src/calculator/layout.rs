@@ -1,10 +1,11 @@
 //! DIP-space geometry, pixel snapping, hit-testing, header relocation, and Tab order
 //! for Mako Calculator (Basic 4×5 + floating History sidebar).
 
-use calc_core::{BinaryOp, HistoryBucket, HistoryEntry};
+use calc_core::{AngleUnit, BinaryOp, HistoryBucket, HistoryEntry};
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout, WindowCapabilities};
 use mako_ui::geom::{RectF, snap_rect};
 use shell_core::Language;
+use shell_core::i18n::calculator_strings_in;
 
 /// Outer body width of the Basic calculator (DIPs): `12 + 4×46 + 3×8 + 12 = 232`.
 pub(crate) const BASIC_WIDTH_DIP: f32 = 232.0;
@@ -58,7 +59,6 @@ pub(crate) enum KeyRole {
     Utility,
     Digit,
     Operator,
-    #[allow(dead_code)]
     Scientific,
 }
 
@@ -72,6 +72,14 @@ pub(crate) enum RpnPill {
 
 impl RpnPill {
     pub(crate) const ALL: [Self; 3] = [Self::SwapXY, Self::RollDown, Self::Drop];
+
+    pub(crate) fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::SwapXY => "x↔y",
+            Self::RollDown => "R↓",
+            Self::Drop => calculator_strings_in(lang).rpn_drop,
+        }
+    }
 }
 
 /// Logical key identity covering every cell in the Scientific 10×5 grid (`final.mp4`).
@@ -111,11 +119,79 @@ pub(crate) enum SciKey {
 }
 
 impl SciKey {
-    #[allow(dead_code)]
     pub(crate) const fn role(self) -> KeyRole {
         match self {
             Self::Basic(b) => b.role(),
             _ => KeyRole::Scientific,
+        }
+    }
+
+    /// Returns the localized display label matching `final.mp4` (`sen`/`sin`, `tg`/`tan`, `2nd`).
+    pub(crate) fn label(self, second: bool, angle: AngleUnit, lang: Language) -> &'static str {
+        let t = calculator_strings_in(lang);
+        match self {
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::MemClear => "mc",
+            Self::MemAdd => "m+",
+            Self::MemSub => "m-",
+            Self::MemRecall => "mr",
+            Self::Second => "2nd",
+            Self::Square => "x²",
+            Self::Cube => "x³",
+            Self::Pow => "xʸ",
+            Self::ExpOrPowY => if second { "yˣ" } else { "eˣ" },
+            Self::Pow10OrPow2 => if second { "2ˣ" } else { "10ˣ" },
+            Self::Reciprocal => "¹/x",
+            Self::Sqrt => "²√x",
+            Self::Cbrt => "³√x",
+            Self::YRoot => "ʸ√x",
+            Self::LnOrLogY => if second { "logᵧ" } else { "ln" },
+            Self::Log10OrLog2 => if second { "log₂" } else { "log₁₀" },
+            Self::Factorial => "x!",
+            Self::Sin => if second { t.fn_asin } else { t.fn_sin },
+            Self::Cos => if second { t.fn_acos } else { t.fn_cos },
+            Self::Tan => if second { t.fn_atan } else { t.fn_tan },
+            Self::ConstE => "e",
+            Self::Ee => "EE",
+            Self::Rand => t.label_rand,
+            Self::Sinh => if second { t.fn_asinh } else { t.fn_sinh },
+            Self::Cosh => if second { t.fn_acosh } else { t.fn_cosh },
+            Self::Tanh => if second { t.fn_atanh } else { t.fn_tanh },
+            Self::ConstPi => "π",
+            Self::AngleToggle => match angle {
+                AngleUnit::Deg => t.label_rad,
+                AngleUnit::Rad => t.label_deg,
+            },
+            Self::Basic(_) => "",
+        }
+    }
+
+    /// Returns the localized tooltip description for Scientific keys (shown after 450 ms hover).
+    pub(crate) fn tooltip(self, second: bool, lang: Language) -> Option<&'static str> {
+        let t = calculator_strings_in(lang);
+        match self {
+            Self::MemClear => Some(t.tip_mc),
+            Self::MemAdd => Some(t.tip_m_plus),
+            Self::MemSub => Some(t.tip_m_minus),
+            Self::MemRecall => Some(t.tip_mr),
+            Self::Second => Some(t.tip_second),
+            Self::Square => Some(t.tip_square),
+            Self::Cube => Some(t.tip_cube),
+            Self::Pow => Some(t.tip_pow),
+            Self::ExpOrPowY => Some(if second { t.tip_pow } else { t.tip_exp }),
+            Self::Pow10OrPow2 => Some(if second { t.tip_pow2 } else { t.tip_pow10 }),
+            Self::Reciprocal => Some(t.tip_reciprocal),
+            Self::Sqrt => Some(t.tip_sqrt),
+            Self::Cbrt => Some(t.tip_cbrt),
+            Self::YRoot => Some(t.tip_yroot),
+            Self::LnOrLogY => Some(if second { t.tip_log_y } else { t.tip_ln }),
+            Self::Log10OrLog2 => Some(if second { t.tip_log2 } else { t.tip_log10 }),
+            Self::Factorial => Some(t.tip_factorial),
+            Self::Ee => Some(t.tip_ee),
+            Self::Rand => Some(t.tip_rand),
+            Self::AngleToggle => Some(t.tip_angle),
+            _ => None,
         }
     }
 
@@ -264,18 +340,12 @@ pub(crate) struct CalcLayout {
     pub(crate) mode_btn: RectF,
     pub(crate) secondary_display: RectF,
     pub(crate) primary_display: RectF,
-    #[allow(dead_code)]
     pub(crate) angle_badge_rect: Option<RectF>,
-    #[allow(dead_code)]
     pub(crate) rpn_z_rect: Option<RectF>,
-    #[allow(dead_code)]
     pub(crate) rpn_y_rect: Option<RectF>,
     pub(crate) rpn_pills: Vec<(RpnPill, RectF)>,
     pub(crate) keys: [KeyRect; 20],
     pub(crate) sci_keys: Vec<SciKeyRect>,
-    #[allow(dead_code)]
-    pub(crate) sci_mode_t: f32,
-    #[allow(dead_code)]
     pub(crate) rpn_enabled: bool,
 }
 
@@ -572,7 +642,6 @@ impl CalcLayout {
             rpn_pills,
             keys,
             sci_keys,
-            sci_mode_t: mt,
             rpn_enabled,
         }
     }
