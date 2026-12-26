@@ -74,7 +74,8 @@ mod windows_app {
         spawn_move_paths_to_trash, started_app, spawn_notify_activity, spawn_notify_calendar,
         spawn_notify_calculator, spawn_notify_media, spawn_notify_notes,
         spawn_notify_finder, spawn_notify_finder_language,
-        spawn_notify_settings, spawn_open_activity, spawn_open_or_launch_finder,
+        spawn_notify_settings, spawn_open_activity, spawn_open_calculator,
+        spawn_open_or_launch_finder,
         spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         spawn_show_in_finder_or_explorer,
@@ -100,8 +101,8 @@ mod windows_app {
         ControlCommand, ControlReply, DockHold, DockState, Refusal, SwitcherStep, WindowAction,
     };
     use shell_ipc::{
-        ActivityMessage, DockMessage, FinderMessage, IpcThemeMode, SettingsMessage,
-        default_pipe_name, send_dock_message,
+        ActivityMessage, CalculatorMessage, DockMessage, FinderMessage, IpcThemeMode,
+        SettingsMessage, default_pipe_name, send_dock_message,
     };
     use shell_ports::{AppBarHost, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
@@ -185,6 +186,7 @@ mod windows_app {
             mission_win_tab: appearance.mission_control.win_tab,
             emoji_win_dot: appearance.defaults.emoji_win_dot,
             clipboard_win_v: appearance.clipboard.win_v,
+            calculator_key: appearance.defaults.calculator_key,
         }
     }
 
@@ -5669,6 +5671,12 @@ mod windows_app {
                         close_launcher(false);
                     }
                     spawn_open_activity(ActivityMessage::Focus);
+                }
+                DockWindowEvent::CalculatorKey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
+                    spawn_open_calculator(CalculatorMessage::Focus);
                 }
                 DockWindowEvent::MissionKey => {
                     if launcher_open() {

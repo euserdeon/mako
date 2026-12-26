@@ -975,6 +975,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_section: "Aktivitätsanzeige",
     defaults_activity_shortcut: "Ctrl+Shift+Esc ersetzen",
     defaults_activity_shortcut_hint: "Öffnet die Aktivitätsanzeige von Mako statt des Task-Managers von Windows",
+    defaults_calculator_key: "Rechner-Taste ersetzen",
+    defaults_calculator_key_hint: "Öffnet Mako-Rechner mit der Rechner-Taste der Tastatur",
     defaults_activity_system: "Task-Manager von Windows ersetzen",
     defaults_activity_system_hint: "Leitet taskmgr.exe systemweit um (braucht einen Administrator)",
     defaults_media_section: "Medienwiedergabe",

@@ -976,6 +976,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_section: "Activity Monitor",
     defaults_activity_shortcut: "Replace Ctrl+Shift+Esc",
     defaults_activity_shortcut_hint: "Open Mako Activity Monitor instead of Windows Task Manager",
+    defaults_calculator_key: "Replace Calculator key",
+    defaults_calculator_key_hint: "Open Mako Calculator with the keyboard's Calculator key",
     defaults_activity_system: "Replace Windows Task Manager",
     defaults_activity_system_hint: "Redirect taskmgr.exe system-wide (requires administrator approval)",
     defaults_media_section: "Media Player",

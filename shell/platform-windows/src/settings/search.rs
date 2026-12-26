@@ -696,6 +696,16 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::Defaults,
+        control: Some(Control::Defaults(DefaultsControl::CalculatorKey)),
+        title: |t| t.defaults_calculator_key,
+        extras: &[
+            |t| t.defaults,
+            |t| t.defaults_shell_section,
+            |t| t.defaults_calculator_key_hint,
+        ],
+    },
+    IndexedItem {
+        page: Page::Defaults,
         control: Some(Control::Defaults(DefaultsControl::ActivitySystem)),
         title: |t| t.defaults_activity_system,
         extras: &[

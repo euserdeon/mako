@@ -976,6 +976,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_section: "Monitor de Atividade",
     defaults_activity_shortcut: "Substituir Ctrl+Shift+Esc",
     defaults_activity_shortcut_hint: "Abre o Monitor de Atividade do Mako em vez do Gerenciador de Tarefas",
+    defaults_calculator_key: "Substituir tecla Calculadora",
+    defaults_calculator_key_hint: "Abre a Calculadora do Mako com a tecla Calculadora do teclado",
     defaults_activity_system: "Substituir Gerenciador de Tarefas do Windows",
     defaults_activity_system_hint: "Redireciona o taskmgr.exe no sistema todo (pede permissão de administrador)",
     defaults_media_section: "Reprodutor de Mídia",

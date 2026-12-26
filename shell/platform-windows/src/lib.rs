@@ -362,8 +362,8 @@ pub use emoji::{EmojiAim, emoji_aim, emoji_picker_open, finish_emoji_download};
 pub use mission_control::{MissionAction, MissionControlService, MissionRequest};
 #[cfg(windows)]
 pub use system_shortcuts::{
-    ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY,
-    WM_APP_CLIPBOARD_KEY, WM_APP_EMOJI_KEY, WM_APP_MISSION_KEY,
+    ShortcutConfig, SystemShortcuts, WM_APP_ACTIVITY_KEY, WM_APP_CALCULATOR_KEY, WM_APP_FINDER_KEY,
+    WM_APP_LAUNCHER_KEY, WM_APP_CLIPBOARD_KEY, WM_APP_EMOJI_KEY, WM_APP_MISSION_KEY,
 };
 #[cfg(windows)]
 pub use notes::{default_notes_data_path, run_notes_app};

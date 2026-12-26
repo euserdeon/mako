@@ -63,7 +63,8 @@ use crate::glass_panels::{PanelOutcome, show_stack_panel};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
 use crate::system_shortcuts::{
-    WM_APP_ACTIVITY_KEY, WM_APP_CLIPBOARD_KEY, WM_APP_EMOJI_KEY, WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY, WM_APP_MISSION_KEY,
+    WM_APP_ACTIVITY_KEY, WM_APP_CALCULATOR_KEY, WM_APP_CLIPBOARD_KEY, WM_APP_EMOJI_KEY,
+    WM_APP_FINDER_KEY, WM_APP_LAUNCHER_KEY, WM_APP_MISSION_KEY,
 };
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
@@ -205,6 +206,8 @@ pub enum DockWindowEvent {
     FinderKey,
     /// `Ctrl+Shift+Esc` intercepted to open Mako Activity Monitor (`system_shortcuts::SystemShortcuts`).
     ActivityKey,
+    /// Keyboard Calculator key (`VK_LAUNCH_APP2`) intercepted to open Mako Calculator.
+    CalculatorKey,
     /// `Win+Tab` intercepted to open Mission Control (`system_shortcuts::SystemShortcuts`).
     MissionKey,
     /// `Win+.` intercepted to open the emojis (`system_shortcuts::SystemShortcuts`).
@@ -3252,6 +3255,13 @@ unsafe extern "system" fn dock_wnd_proc(
             if hwnd == ctx.window.hwnd {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::ActivityKey);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_CALCULATOR_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::CalculatorKey);
             }
             return LRESULT(0);
         }
