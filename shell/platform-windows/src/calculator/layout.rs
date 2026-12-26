@@ -235,13 +235,13 @@ impl CalcLayout {
         let disp_w = ((BASIC_WIDTH_DIP - 32.0) * scale).round().max(1.0);
         let secondary_display = snap_rect(RectF::new(
             disp_x,
-            (38.0 * scale).round(),
+            (40.0 * scale).round(),
             disp_w,
             (18.0 * scale).round(),
         ));
         let primary_display = snap_rect(RectF::new(
             disp_x,
-            (56.0 * scale).round(),
+            (58.0 * scale).round(),
             disp_w,
             (42.0 * scale).round(),
         ));

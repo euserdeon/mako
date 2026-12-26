@@ -33,10 +33,16 @@ impl HistoryEntry {
         CalcDecimal::parse_ascii(&self.result_exact).unwrap_or(CalcDecimal::ERROR)
     }
 
-    /// Formats the compact sidebar preview (4 significant digits, e.g. `3,143`, `6,914e23`).
+    /// Formats the compact sidebar preview: preserves short exact values (e.g. `2.739,9`,
+    /// `8.219,7`) and compacts long/scientific values to 4 significant digits (`3,143`, `6,914e23`).
     pub fn compact_result(&self, lang: Language, use_thousands: bool) -> Option<String> {
-        self.result_decimal()
-            .format(FormatOptions::history(lang, use_thousands))
+        let dec = self.result_decimal();
+        let full = dec.format(FormatOptions::basic(lang, use_thousands, None))?;
+        let digit_count = full.chars().filter(char::is_ascii_digit).count();
+        if digit_count <= 5 && !full.contains('e') {
+            return Some(full);
+        }
+        dec.format(FormatOptions::history(lang, use_thousands))
     }
 
     /// Formats the full result for clipboard copy or restore.
@@ -274,5 +280,11 @@ mod tests {
         let entry = store.get(id).unwrap();
         assert_eq!(entry.compact_result(Language::PtBr, true).as_deref(), Some("3,143"));
         assert_eq!(entry.full_result(Language::PtBr, true).as_deref(), Some("3,14285714"));
+        let exact = CalcDecimal::parse_ascii("8219.7").unwrap();
+        let id2 = store.push(1001, "2.739,9×3".into(), vec![], exact, CalcMode::Basic);
+        assert_eq!(
+            store.get(id2).unwrap().compact_result(Language::PtBr, true).as_deref(),
+            Some("8.219,7")
+        );
     }
 }
