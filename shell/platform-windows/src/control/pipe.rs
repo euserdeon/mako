@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 
 use shell_ipc::control::{ControlCommand, ControlReply, MAX_COMMAND_BYTES, Refusal};
 use shell_ipc::{
-    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage,
-    MAX_MESSAGE_BYTES, MediaMessage, NotesMessage, SettingsMessage, SpaceMessage, decode_message,
-    encode_line,
+    ActivityMessage, CalculatorMessage, CalendarMessage, DesktopMessage, DockMessage,
+    FinderMessage, MAX_MESSAGE_BYTES, MediaMessage, NotesMessage, SettingsMessage, SpaceMessage,
+    decode_message, encode_line,
 };
 use windows::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
@@ -129,6 +129,16 @@ macro_rules! told_to_apps {
 
 impl Message for MediaMessage {
     const PIPE: &str = "media";
+    const LONGEST: usize = MAX_MESSAGE_BYTES;
+    const FROM_MAKO: bool = false;
+
+    fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        Self::decode(line)
+    }
+}
+
+impl Message for CalculatorMessage {
+    const PIPE: &str = "calculator";
     const LONGEST: usize = MAX_MESSAGE_BYTES;
     const FROM_MAKO: bool = false;
 

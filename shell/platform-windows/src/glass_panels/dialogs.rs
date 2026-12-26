@@ -972,6 +972,10 @@ pub(super) struct ConfirmPanel {
     pub(super) confirm_label: String,
     pub(super) cancel_label: String,
     pub(super) destructive: bool,
+    /// Optional explicit confirm button RGB (e.g. Calculator orange `#FF9F0A` / `#FF9500`).
+    pub(super) confirm_rgb_override: Option<(u8, u8, u8)>,
+    /// Compact `264×158` pill alert geometry matching macOS 26 Tahoe (`pasted-image-1.png`).
+    pub(super) compact_pill: bool,
     /// A third answer, to the left of the others. Empty where there is none.
     pub(super) other_label: String,
     pub(super) confirmed: bool,
@@ -989,11 +993,105 @@ impl GlassPanelController for ConfirmPanel {
     }
 
     fn size_dip(&self) -> (f32, f32) {
-        (if self.other_label.is_empty() { 360.0 } else { 412.0 }, 168.0)
+        if self.compact_pill {
+            (264.0, 158.0)
+        } else {
+            (if self.other_label.is_empty() { 360.0 } else { 412.0 }, 168.0)
+        }
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
         let s = c.scale;
+        if self.compact_pill {
+            let (dw, dh) = self.size_dip();
+            let pad = 16.0 * s;
+            let inner_w = dw * s - pad * 2.0;
+            let mut measure_title = |text: &str| c.measure_text_w(text, FontRole::Semibold);
+            let title_lines = wrap(&self.title, inner_w, 2, &mut measure_title);
+            let title_h = 18.0 * s;
+            let mut ty = pad + 4.0 * s;
+            for line in &title_lines {
+                c.draw_text(
+                    line,
+                    UiRect::new(pad, ty, inner_w, title_h),
+                    FontRole::Semibold,
+                    TextAlign::Left,
+                    c.text_rgb(),
+                    0.98,
+                );
+                ty += title_h;
+            }
+            let body_lines = Self::body_lines(c, &self.body, inner_w);
+            let body_h = 16.0 * s;
+            let mut by = ty + 8.0 * s;
+            for line in &body_lines {
+                c.draw_text(
+                    line,
+                    UiRect::new(pad, by, inner_w, body_h),
+                    FontRole::Small,
+                    TextAlign::Left,
+                    c.muted_rgb(),
+                    0.92,
+                );
+                by += body_h;
+            }
+            let btn_h = 32.0 * s;
+            let btn_r = 16.0 * s;
+            let gap = 10.0 * s;
+            let btn_w = (inner_w - gap) * 0.5;
+            let btn_y = dh * s - pad - btn_h;
+            self.cancel_btn = UiRect::new(pad, btn_y, btn_w, btn_h);
+            self.ok_btn = UiRect::new(pad + btn_w + gap, btn_y, btn_w, btn_h);
+
+            let cancel_prs = self.pressed == Some(1);
+            let cancel_hov = c.over(hover_pt, self.cancel_btn);
+            let cancel_rgb = if c.dark { (255, 255, 255) } else { (0, 0, 0) };
+            let cancel_alpha = match (c.dark, cancel_prs, cancel_hov) {
+                (true, true, _) => 0.34,
+                (true, false, true) => 0.28,
+                (true, false, false) => 0.20,
+                (false, true, _) => 0.22,
+                (false, false, true) => 0.14,
+                (false, false, false) => 0.09,
+            };
+            c.fill_rounded_rect(self.cancel_btn, btn_r, cancel_rgb, cancel_alpha);
+            if self.focus_idx == 1 {
+                c.draw_focus_ring(self.cancel_btn, btn_r);
+            }
+            c.draw_text(
+                &self.cancel_label,
+                self.cancel_btn,
+                FontRole::Semibold,
+                TextAlign::Center,
+                c.text_rgb(),
+                0.96,
+            );
+
+            let ok_rgb = self.confirm_rgb_override.unwrap_or_else(|| {
+                if self.destructive {
+                    c.destructive_rgb()
+                } else {
+                    c.accent_rgb()
+                }
+            });
+            let ok_hov = c.over(hover_pt, self.ok_btn);
+            let ok_prs = self.pressed == Some(0);
+            let ok_alpha = if ok_prs { 0.78 } else if ok_hov { 1.0 } else { 0.94 };
+            c.fill_rounded_rect(self.ok_btn, btn_r, ok_rgb, ok_alpha);
+            if self.focus_idx == 0 {
+                c.draw_focus_ring(self.ok_btn, btn_r);
+            }
+            c.draw_text(
+                &self.confirm_label,
+                self.ok_btn,
+                FontRole::Semibold,
+                TextAlign::Center,
+                (255, 255, 255),
+                0.99,
+            );
+            return;
+        }
+
         let pad = 20.0 * s;
         let inner_w = self.size_dip().0 * s - pad * 2.0;
 
@@ -1034,11 +1132,13 @@ impl GlassPanelController for ConfirmPanel {
             self.draw_plain(c, hover_pt, 2);
         }
 
-        let ok_rgb = if self.destructive {
-            c.destructive_rgb()
-        } else {
-            c.accent_rgb()
-        };
+        let ok_rgb = self.confirm_rgb_override.unwrap_or_else(|| {
+            if self.destructive {
+                c.destructive_rgb()
+            } else {
+                c.accent_rgb()
+            }
+        });
         let ok_hov = c.over(hover_pt, self.ok_btn);
         let ok_prs = self.pressed == Some(0);
         let ok_alpha = if ok_prs {
@@ -1169,6 +1269,27 @@ pub fn show_confirm_dialog(
     run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop).confirmed
 }
 
+/// Shows a compact `264×158` pill confirmation alert on Mako's Liquid Glass with a custom confirm
+/// button accent (e.g. Calculator delete orange `#FF9F0A` / `#FF9500`). Starts focus on Cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn show_confirm_dialog_styled(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    confirm_rgb: (u8, u8, u8),
+    backdrop: GlassBackdropContext<'_>,
+) -> bool {
+    let mut panel = ConfirmPanel::new(title, body, confirm_label, cancel_label, false);
+    panel.confirm_rgb_override = Some(confirm_rgb);
+    panel.compact_pill = true;
+    panel.focus_idx = 1;
+    run_confirm_panel(panel, monitor_rect, theme, dpi_scale, backdrop).confirmed
+}
+
 /// Asks the user to let `mako-ctl` control this Mako, which has the rights of an administrator. It
 /// starts on the button that says no: a key meant for something else does not say yes.
 pub fn show_allow_tools_dialog(
@@ -1265,6 +1386,8 @@ impl ConfirmPanel {
             confirm_label: confirm.to_string(),
             cancel_label: cancel.to_string(),
             destructive,
+            confirm_rgb_override: None,
+            compact_pill: false,
             other_label: String::new(),
             confirmed: false,
             other: false,

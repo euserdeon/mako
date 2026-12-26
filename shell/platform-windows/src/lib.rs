@@ -23,6 +23,8 @@ mod audio_device_watch;
 #[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
+mod calculator;
+#[cfg(windows)]
 mod sonari;
 #[cfg(windows)]
 mod space;
@@ -241,6 +243,8 @@ pub use clipboard::{
     ClipAim, ClipboardHistoryService, Clips, clip_aim, clipboard_panel_open,
 };
 #[cfg(windows)]
+pub use calculator::{default_calculator_prefs_path, run_calculator_app};
+#[cfg(windows)]
 pub use calendar::{default_calendar_data_path, run_calendar_app};
 #[cfg(windows)]
 pub use comp_backdrop::HostBackdrop;
@@ -280,8 +284,8 @@ pub use finder_fs::{
 };
 #[cfg(windows)]
 pub use finder_ipc::{
-    ActivityIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer, NotesIpcServer,
-    SettingsIpcServer,
+    ActivityIpcServer, CalculatorIpcServer, CalendarIpcServer, DockIpcServer, FinderIpcServer,
+    NotesIpcServer, SettingsIpcServer,
 };
 #[cfg(windows)]
 pub use finder_shell_window::FinderShellWindow;

@@ -182,6 +182,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "calculator-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
 name = "calendar-bin"
 version = "0.1.0"
 dependencies = [
@@ -1446,6 +1456,7 @@ dependencies = [
 name = "platform-windows"
 version = "0.1.0"
 dependencies = [
+ "calc-core",
  "desktop-ui",
  "finder-core",
  "finder-render",
