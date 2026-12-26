@@ -3,6 +3,7 @@
 pub(crate) mod layered_host;
 pub(crate) mod layout;
 pub(crate) mod menus;
+pub(crate) mod rates;
 pub(crate) mod scene;
 #[cfg(test)]
 mod snapshots;
@@ -12,10 +13,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use calc_core::{
-    BinaryOp, CalcMode, CalculatorEngine, CalculatorPreferences, ConstKind, FnLabels,
+    BinaryOp, CalcMode, CalculatorEngine, CalculatorPreferences, ConstKind, ConvertField, FnLabels,
     FormatOptions, HISTORY_FILE, HistoryStore, PREFS_FILE, PostfixOp, ProgOp, UnaryFn, load_prefs,
     save_prefs,
 };
+use shell_core::converter::UnitCategory;
 use mako_chrome::{ChromeAction, WindowChromeState};
 use mako_ui::motion::{DampedSpring, MotionPreference, SpringSpec};
 use mako_ui::widgets::button::ButtonPhysics;
@@ -47,16 +49,19 @@ use self::layered_host::{
     run_layered_calc_window,
 };
 use self::layout::{
-    BASIC_HEIGHT_DIP, BASIC_WIDTH_DIP, BasicKey, CalcHit, CalcLayout, PROG_BINARY_EXTRA_H_DIP,
-    PROG_HEIGHT_DIP, PROG_WIDTH_DIP, ProgKey, ProgToggle, RPN_EXTRA_H_DIP, RpnPill,
-    SCI_WIDTH_DIP, SIDEBAR_SPAN_DIP, SciKey,
+    BASIC_HEIGHT_DIP, BASIC_WIDTH_DIP, BasicKey, CONVERT_EXTRA_H_DIP, CalcHit, CalcLayout,
+    PROG_BINARY_EXTRA_H_DIP, PROG_HEIGHT_DIP, PROG_WIDTH_DIP, ProgKey, ProgToggle, RPN_EXTRA_H_DIP,
+    RpnPill, SCI_WIDTH_DIP, SIDEBAR_SPAN_DIP, SciKey,
 };
 use self::menus::{
-    CMD_HIST_COPY_EXPR, CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_MODE_BASIC,
-    CMD_MODE_PROGRAMMER, CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY,
-    CMD_TOGGLE_RPN, CalcMenuAction, CalcMenuState, build_app_menus, history_context_entries,
-    mode_menu_entries, open_calc_menu, overflow_menu_entries, shortcut_card_lines,
+    CMD_CONV_CAT_BASE, CMD_CONV_REFRESH, CMD_CONV_UNIT_BASE, CMD_HIST_COPY_EXPR,
+    CMD_HIST_COPY_RESULT, CMD_HIST_DELETE, CMD_MODE_BASIC, CMD_MODE_PROGRAMMER,
+    CMD_MODE_SCIENTIFIC, CMD_OVERFLOW_CLEAR_ALL, CMD_OVERFLOW_HISTORY, CMD_TOGGLE_CONVERT,
+    CMD_TOGGLE_RPN, CalcMenuAction, CalcMenuState, build_app_menus, convert_category_entries,
+    convert_unit_entries, history_context_entries, mode_menu_entries, open_calc_menu,
+    overflow_menu_entries, shortcut_card_lines,
 };
+use self::rates::{CachedRates, RATES_FILE, load_rates_cache, spawn_refresh_thread};
 use self::scene::{CalcPalette, CalcScene, CalcView};
 
 /// Viscous Liquid Glass spring for sidebar expand/collapse (`zeta = 0.86`, zero wobble).
@@ -101,6 +106,10 @@ pub fn default_calculator_prefs_path() -> PathBuf {
 
 fn default_history_path() -> PathBuf {
     default_dock_config_path().with_file_name(HISTORY_FILE)
+}
+
+fn default_rates_path() -> PathBuf {
+    default_dock_config_path().with_file_name(RATES_FILE)
 }
 
 fn unix_now_s() -> i64 {
@@ -170,6 +179,8 @@ struct PendingAction {
 enum PendingModalKind {
     ModeMenu,
     OverflowMenu,
+    ConvertCategoryMenu,
+    ConvertUnitMenu { is_from: bool },
     HistoryMenu { id: u64, anchor: (i32, i32) },
     ConfirmDeleteOne { id: u64 },
     ConfirmClearAll,
@@ -220,6 +231,11 @@ pub(crate) struct CalculatorApp {
     ipc_tx: Sender<CalculatorMessage>,
     ipc_rx: Receiver<CalculatorMessage>,
     ipc_server: Option<CalculatorIpcServer>,
+    rates_path: PathBuf,
+    rates_tx: Sender<CachedRates>,
+    rates_rx: Receiver<CachedRates>,
+    rates_loaded: bool,
+    rates_inflight: bool,
 }
 
 impl CalculatorApp {
@@ -245,8 +261,15 @@ impl CalculatorApp {
         engine.programmer.set_signed(prefs.prog_signed);
         engine.programmer.show_binary = prefs.prog_show_binary;
         engine.programmer.char_view = prefs.prog_char_view;
+        engine.convert.set_category(UnitCategory::from_index(prefs.convert_category));
+        engine.convert.set_from_unit(usize::from(prefs.convert_from));
+        engine.convert.set_to_unit(usize::from(prefs.convert_to));
+        engine.convert.enabled = prefs.convert_enabled && initial_mode != CalcMode::Programmer;
         engine.seed_rng((unix_now_s() as u64) ^ 0x517C_C1B7_2722_0A95);
-        if prefs.rpn_enabled && initial_mode != CalcMode::Programmer && !prefs.convert_enabled {
+        if prefs.rpn_enabled
+            && initial_mode != CalcMode::Programmer
+            && !engine.convert.enabled
+        {
             engine.set_rpn_enabled(true);
         }
 
@@ -267,6 +290,15 @@ impl CalculatorApp {
         chrome.on_focus_changed(true);
 
         let (ipc_tx, ipc_rx) = mpsc::channel();
+        let (rates_tx, rates_rx) = mpsc::channel();
+        let rates_path = default_rates_path();
+        let extra_overlay = if engine.convert.enabled {
+            CONVERT_EXTRA_H_DIP
+        } else if engine.rpn_enabled {
+            RPN_EXTRA_H_DIP
+        } else {
+            0.0
+        };
         let (init_pane_w, init_body_h) = match initial_mode {
             CalcMode::Programmer => (
                 PROG_WIDTH_DIP,
@@ -277,14 +309,8 @@ impl CalculatorApp {
                         0.0
                     },
             ),
-            CalcMode::Scientific => (
-                SCI_WIDTH_DIP,
-                BASIC_HEIGHT_DIP + if engine.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 },
-            ),
-            CalcMode::Basic => (
-                BASIC_WIDTH_DIP,
-                BASIC_HEIGHT_DIP + if engine.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 },
-            ),
+            CalcMode::Scientific => (SCI_WIDTH_DIP, BASIC_HEIGHT_DIP + extra_overlay),
+            CalcMode::Basic => (BASIC_WIDTH_DIP, BASIC_HEIGHT_DIP + extra_overlay),
         };
         let layout = CalcLayout::compute_all(
             scale,
@@ -292,6 +318,7 @@ impl CalculatorApp {
             mode_init,
             initial_mode == CalcMode::Programmer,
             engine.programmer.show_binary,
+            engine.convert.enabled,
             engine.rpn_enabled,
             engine.history.entries(),
             unix_now_s(),
@@ -347,6 +374,11 @@ impl CalculatorApp {
             ipc_tx,
             ipc_rx,
             ipc_server: None,
+            rates_path,
+            rates_tx,
+            rates_rx,
+            rates_loaded: false,
+            rates_inflight: false,
         };
         if app.prefs.history_open {
             app.ensure_history_loaded();
@@ -412,6 +444,7 @@ impl CalculatorApp {
             self.mode_spring.value.clamp(0.0, 1.0),
             self.engine.mode == CalcMode::Programmer,
             self.engine.programmer.show_binary,
+            self.engine.convert.enabled,
             self.engine.rpn_enabled,
             self.engine.history.entries(),
             unix_now_s(),
@@ -420,6 +453,68 @@ impl CalculatorApp {
             self.lang,
         );
         self.history_scroll_px = self.history_scroll_px.clamp(0.0, self.layout.history_max_scroll);
+    }
+
+    fn ensure_currency_rates(&mut self, force: bool, wake: layered_host::CalcWakeHandle) {
+        if !self.engine.convert.enabled || self.engine.convert.category != UnitCategory::Currency {
+            return;
+        }
+        if !self.rates_loaded {
+            self.rates_loaded = true;
+            if let Some(cached) = load_rates_cache(&self.rates_path) {
+                self.engine.convert.set_rates(
+                    cached.rates_usd_per_unit,
+                    cached.date,
+                    cached.updated_unix_s,
+                );
+            }
+        }
+        let now = unix_now_s();
+        if !self.rates_inflight && (force || self.engine.convert.rates_are_stale(now)) {
+            self.rates_inflight = true;
+            spawn_refresh_thread(self.rates_path.clone(), self.rates_tx.clone(), wake);
+        }
+    }
+
+    fn drain_rates(&mut self, ctx: &mut CalcHostCtx<'_>) {
+        while let Ok(cached) = self.rates_rx.try_recv() {
+            self.rates_inflight = false;
+            self.engine.convert.set_rates(
+                cached.rates_usd_per_unit,
+                cached.date,
+                cached.updated_unix_s,
+            );
+            ctx.request_full_redraw();
+        }
+    }
+
+    fn toggle_convert(&mut self, ctx: &mut CalcHostCtx<'_>) {
+        if self.engine.mode == CalcMode::Programmer {
+            self.engine.mode = CalcMode::Basic;
+            self.prefs.mode = CalcMode::Basic;
+            self.mode_spring.snap(0.0);
+        }
+        let next = !self.engine.convert.enabled;
+        self.engine.convert.enabled = next;
+        self.prefs.convert_enabled = next;
+        if next {
+            if self.engine.rpn_enabled {
+                self.engine.set_rpn_enabled(false);
+                self.prefs.rpn_enabled = false;
+            }
+            let cur_val = self.engine.current_value();
+            self.engine
+                .convert
+                .seed_from_tokens(self.engine.expr.tokens(), cur_val);
+            self.ensure_currency_rates(false, ctx.wake);
+        }
+        self.hovered = None;
+        self.pressed = None;
+        self.display_scroll_px = 0.0;
+        self.scene.release_glass();
+        self.recompute_layout();
+        ctx.request_full_redraw();
+        self.save_prefs();
     }
 
     fn toggle_binary_panel(&mut self, ctx: &mut CalcHostCtx<'_>) {
@@ -490,9 +585,15 @@ impl CalculatorApp {
             self.engine.set_second_layer(false);
             self.shift_held_second = false;
         }
-        if mode == CalcMode::Programmer && self.engine.rpn_enabled {
-            self.engine.set_rpn_enabled(false);
-            self.prefs.rpn_enabled = false;
+        if mode == CalcMode::Programmer {
+            if self.engine.rpn_enabled {
+                self.engine.set_rpn_enabled(false);
+                self.prefs.rpn_enabled = false;
+            }
+            if self.engine.convert.enabled {
+                self.engine.convert.enabled = false;
+                self.prefs.convert_enabled = false;
+            }
         }
         self.hovered = None;
         self.pressed = None;
@@ -663,6 +764,59 @@ impl CalculatorApp {
     }
 
     fn trigger_key(&mut self, key: BasicKey, ctx: &mut CalcHostCtx<'_>) {
+        if self.engine.convert.enabled && self.engine.mode != CalcMode::Programmer {
+            let expr = self.engine.convert.active_expr_mut();
+            match key {
+                BasicKey::Digit(d) => {
+                    expr.strip_leading_zero_if_lone();
+                    let _ = expr.push(calc_core::Token::Digit(d));
+                }
+                BasicKey::Decimal => {
+                    if !expr.current_number_has_dot() {
+                        if !matches!(expr.tokens().last(), Some(calc_core::Token::Digit(_))) {
+                            let _ = expr.push(calc_core::Token::Digit(0));
+                        }
+                        let _ = expr.push(calc_core::Token::Dot);
+                    }
+                }
+                BasicKey::Add => {
+                    let _ = expr.push(calc_core::Token::Bin(BinaryOp::Add));
+                }
+                BasicKey::Subtract => {
+                    let _ = expr.push(calc_core::Token::Bin(BinaryOp::Sub));
+                }
+                BasicKey::Multiply => {
+                    let _ = expr.push(calc_core::Token::Bin(BinaryOp::Mul));
+                }
+                BasicKey::Divide => {
+                    let _ = expr.push(calc_core::Token::Bin(BinaryOp::Div));
+                }
+                BasicKey::Percent => {
+                    let _ = expr.push(calc_core::Token::Post(PostfixOp::Percent));
+                }
+                BasicKey::Negate => {
+                    let v = expr.evaluate(self.engine.angle_unit).value;
+                    if v.is_finite() {
+                        expr.set_from_decimal(v.negate());
+                    }
+                }
+                BasicKey::Backspace => {
+                    let _ = expr.pop();
+                }
+                BasicKey::Clear => expr.clear(),
+                BasicKey::Equals => {
+                    let v = expr.evaluate(self.engine.angle_unit).value;
+                    if v.is_finite() {
+                        expr.set_from_decimal(v);
+                    }
+                }
+            }
+            self.buttons.kick(key);
+            self.display_scroll_px = 0.0;
+            ctx.request_animation();
+            ctx.request_full_redraw();
+            return;
+        }
         let labels = FnLabels::for_language(self.lang);
         match key {
             BasicKey::Digit(d) => self.engine.input_digit(d),
@@ -807,8 +961,59 @@ impl CalculatorApp {
                     Some(CMD_MODE_BASIC) => self.set_mode(CalcMode::Basic, ctx),
                     Some(CMD_MODE_SCIENTIFIC) => self.set_mode(CalcMode::Scientific, ctx),
                     Some(CMD_MODE_PROGRAMMER) => self.set_mode(CalcMode::Programmer, ctx),
+                    Some(CMD_TOGGLE_CONVERT) => self.toggle_convert(ctx),
                     Some(CMD_TOGGLE_RPN) => self.toggle_rpn(ctx),
                     _ => {}
+                }
+            }
+            PendingModalKind::ConvertCategoryMenu => {
+                if let Some(cl) = &self.layout.convert {
+                    let anchor = (
+                        self.window_rect.x + cl.category_btn.x.round() as i32,
+                        self.window_rect.y + cl.category_btn.bottom().round() as i32 + 4,
+                    );
+                    let entries = convert_category_entries(self.lang, self.engine.convert.category);
+                    match open_calc_menu(anchor, mon, &theme, self.scale, &entries) {
+                        Some(CMD_CONV_REFRESH) => self.ensure_currency_rates(true, ctx.wake),
+                        Some(id) if (CMD_CONV_CAT_BASE..CMD_CONV_CAT_BASE + 15).contains(&id) => {
+                            let cat = UnitCategory::from_index((id - CMD_CONV_CAT_BASE) as u8);
+                            self.engine.convert.set_category(cat);
+                            self.prefs.convert_category = cat.index();
+                            self.prefs.convert_from = self.engine.convert.from_unit as u8;
+                            self.prefs.convert_to = self.engine.convert.to_unit as u8;
+                            self.ensure_currency_rates(false, ctx.wake);
+                            self.save_prefs();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            PendingModalKind::ConvertUnitMenu { is_from } => {
+                if let Some(cl) = &self.layout.convert {
+                    let btn = if is_from { cl.from_unit_btn } else { cl.to_unit_btn };
+                    let active_idx = if is_from {
+                        self.engine.convert.from_unit
+                    } else {
+                        self.engine.convert.to_unit
+                    };
+                    let anchor = (
+                        self.window_rect.x + btn.x.round() as i32,
+                        self.window_rect.y + btn.bottom().round() as i32 + 4,
+                    );
+                    let entries = convert_unit_entries(self.engine.convert.category, active_idx);
+                    if let Some(id) = open_calc_menu(anchor, mon, &theme, self.scale, &entries)
+                        && id >= CMD_CONV_UNIT_BASE
+                    {
+                        let idx = (id - CMD_CONV_UNIT_BASE) as usize;
+                        if is_from {
+                            self.engine.convert.set_from_unit(idx);
+                            self.prefs.convert_from = self.engine.convert.from_unit as u8;
+                        } else {
+                            self.engine.convert.set_to_unit(idx);
+                            self.prefs.convert_to = self.engine.convert.to_unit as u8;
+                        }
+                        self.save_prefs();
+                    }
                 }
             }
             PendingModalKind::OverflowMenu => {
@@ -1030,6 +1235,39 @@ impl CalculatorApp {
                 self.display_scroll_px = 0.0;
                 ctx.request_full_redraw();
             }
+            CalcHit::ConvertCategory => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ConvertCategoryMenu,
+                });
+                ctx.wake.wake();
+            }
+            CalcHit::ConvertFromUnit => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ConvertUnitMenu { is_from: true },
+                });
+                ctx.wake.wake();
+            }
+            CalcHit::ConvertToUnit => {
+                self.pending_modal = Some(PendingAction {
+                    kind: PendingModalKind::ConvertUnitMenu { is_from: false },
+                });
+                ctx.wake.wake();
+            }
+            CalcHit::ConvertFromField => {
+                self.engine.convert.set_active_field(ConvertField::From, self.engine.angle_unit);
+                ctx.request_full_redraw();
+            }
+            CalcHit::ConvertToField => {
+                self.engine.convert.set_active_field(ConvertField::To, self.engine.angle_unit);
+                ctx.request_full_redraw();
+            }
+            CalcHit::ConvertSwap => {
+                self.engine.convert.swap_units();
+                self.prefs.convert_from = self.engine.convert.from_unit as u8;
+                self.prefs.convert_to = self.engine.convert.to_unit as u8;
+                self.save_prefs();
+                ctx.request_full_redraw();
+            }
             CalcHit::Display => {}
         }
     }
@@ -1062,6 +1300,7 @@ impl CalcHostHandler for CalculatorApp {
             self.ipc_server = CalculatorIpcServer::start(self.ipc_tx.clone(), ctx.wake);
         }
         self.drain_ipc(ctx);
+        self.drain_rates(ctx);
         self.flush_history_if_due(false);
         self.process_pending_modal(ctx);
         ctx.request_redraw();
@@ -1316,6 +1555,11 @@ impl CalcHostHandler for CalculatorApp {
             }
         }
 
+        // Ctrl+Alt+C toggles the bidirectional Convert overlay.
+        if mods.ctrl && mods.alt && vk_code == VK_C {
+            self.toggle_convert(ctx);
+            return true;
+        }
         // Preserve Alt+F4 and Alt+Space system shortcuts.
         if mods.alt && vk_code == vk::ESCAPE {
             self.engine.clear_all();
@@ -1588,7 +1832,7 @@ impl CalcHostHandler for CalculatorApp {
             CalcMenuState {
                 lang: self.lang,
                 mode: self.engine.mode,
-                convert_enabled: self.prefs.convert_enabled,
+                convert_enabled: self.engine.convert.enabled,
                 rpn_enabled: self.engine.rpn_enabled,
                 prog_show_binary: self.engine.programmer.show_binary,
                 history_open: self.prefs.history_open,
@@ -1640,7 +1884,8 @@ impl CalcHostHandler for CalculatorApp {
                 ctx.request_full_redraw();
             }
             CalcMenuAction::SetMode(mode) => self.set_mode(mode, ctx),
-            CalcMenuAction::ConvertPlaceholder | CalcMenuAction::MathNotesPlaceholder => {}
+            CalcMenuAction::ToggleConvert => self.toggle_convert(ctx),
+            CalcMenuAction::MathNotesPlaceholder => {}
             CalcMenuAction::ToggleHistory => self.set_history_open(!self.prefs.history_open, ctx),
             CalcMenuAction::ToggleRpn => self.toggle_rpn(ctx),
             CalcMenuAction::ToggleBinaryPanel => self.toggle_binary_panel(ctx),
@@ -1711,6 +1956,10 @@ impl CalcHostHandler for CalculatorApp {
                 | CalcHit::SciKey(_)
                 | CalcHit::RpnPill(_)
                 | CalcHit::ProgBase(_)
+                | CalcHit::ConvertCategory
+                | CalcHit::ConvertFromUnit
+                | CalcHit::ConvertToUnit
+                | CalcHit::ConvertSwap
                 | CalcHit::SidebarToggle
                 | CalcHit::ModeButton
                 | CalcHit::Overflow
@@ -1841,6 +2090,7 @@ impl CalcHostHandler for CalculatorApp {
             rpn_z: rpn_z_str.as_deref(),
             rpn_y: rpn_y_str.as_deref(),
             prog: (self.engine.mode == CalcMode::Programmer).then_some(&self.engine.programmer),
+            convert: self.engine.convert.enabled.then_some(&self.engine.convert),
             tooltip,
             focused_window: self.focused,
             modal_open: self.modal_open,
@@ -1868,6 +2118,13 @@ pub fn run_calculator_app() -> Result<(), String> {
     let prefs_path = default_calculator_prefs_path();
     let history_path = default_history_path();
     let prefs = load_prefs(&prefs_path);
+    let extra_overlay = if prefs.convert_enabled && prefs.mode != CalcMode::Programmer {
+        CONVERT_EXTRA_H_DIP
+    } else if prefs.rpn_enabled && prefs.mode != CalcMode::Programmer {
+        RPN_EXTRA_H_DIP
+    } else {
+        0.0
+    };
     let (pane_w_dip, body_h_dip) = match prefs.mode {
         CalcMode::Programmer => (
             PROG_WIDTH_DIP,
@@ -1878,14 +2135,8 @@ pub fn run_calculator_app() -> Result<(), String> {
                     0.0
                 },
         ),
-        CalcMode::Scientific => (
-            SCI_WIDTH_DIP,
-            BASIC_HEIGHT_DIP + if prefs.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 },
-        ),
-        CalcMode::Basic => (
-            BASIC_WIDTH_DIP,
-            BASIC_HEIGHT_DIP + if prefs.rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 },
-        ),
+        CalcMode::Scientific => (SCI_WIDTH_DIP, BASIC_HEIGHT_DIP + extra_overlay),
+        CalcMode::Basic => (BASIC_WIDTH_DIP, BASIC_HEIGHT_DIP + extra_overlay),
     };
     let body_w_dip = if prefs.history_open {
         pane_w_dip + SIDEBAR_SPAN_DIP

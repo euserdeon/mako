@@ -43,6 +43,8 @@ pub(crate) const SCI_GROUP_GAP_DIP: f32 = 5.0;
 pub(crate) const SCI_KEY_RADIUS_DIP: f32 = 22.0;
 /// Extra window height added when RPN stack mode (`Z / Y / X` + 3 pills) is active (DIPs).
 pub(crate) const RPN_EXTRA_H_DIP: f32 = 46.0;
+/// Extra window height added when the bidirectional Convert overlay is active (DIPs).
+pub(crate) const CONVERT_EXTRA_H_DIP: f32 = 58.0;
 /// Horizontal padding around the keypad and display (DIPs).
 pub(crate) const PAD_DIP: f32 = 12.0;
 /// Basic circular key diameter (DIPs).
@@ -421,7 +423,21 @@ pub(crate) struct ProgLayout {
     pub(crate) keys: Vec<(ProgKey, RectF, f32)>,
 }
 
-/// Every interactive target in the Basic, Scientific, Programmer, and History views.
+/// Geometry for the dual-display bidirectional Convert overlay (`+58 DIP` height).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConvertLayout {
+    pub(crate) category_btn: RectF,
+    pub(crate) status_rect: RectF,
+    pub(crate) from_card: RectF,
+    pub(crate) from_unit_btn: RectF,
+    pub(crate) from_value_rect: RectF,
+    pub(crate) to_card: RectF,
+    pub(crate) to_unit_btn: RectF,
+    pub(crate) to_value_rect: RectF,
+    pub(crate) swap_btn: RectF,
+}
+
+/// Every interactive target in the Basic, Scientific, Programmer, Convert, and History views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CalcHit {
     Close,
@@ -438,6 +454,12 @@ pub(crate) enum CalcHit {
     ProgBase(ProgBase),
     ProgToggle(ProgToggle),
     ProgBit(u8),
+    ConvertCategory,
+    ConvertFromField,
+    ConvertFromUnit,
+    ConvertToField,
+    ConvertToUnit,
+    ConvertSwap,
     Display,
     HistoryRow(u64),
 }
@@ -500,6 +522,7 @@ pub(crate) struct CalcLayout {
     pub(crate) keys: [KeyRect; 20],
     pub(crate) sci_keys: Vec<SciKeyRect>,
     pub(crate) prog: Option<ProgLayout>,
+    pub(crate) convert: Option<ConvertLayout>,
     pub(crate) rpn_enabled: bool,
 }
 
@@ -519,6 +542,7 @@ impl CalcLayout {
             scale,
             sidebar_t,
             0.0,
+            false,
             false,
             false,
             false,
@@ -551,6 +575,7 @@ impl CalcLayout {
             sci_mode_t,
             false,
             false,
+            false,
             rpn_enabled,
             entries,
             now_unix_s,
@@ -561,7 +586,7 @@ impl CalcLayout {
     }
 
     /// Full layout builder covering Basic, Scientific, Programmer (with optional 64-bit binary
-    /// grid), RPN stack, and floating History sidebar.
+    /// grid), Convert dual-display overlay, RPN stack, and floating History sidebar.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_all(
         scale: f32,
@@ -569,6 +594,7 @@ impl CalcLayout {
         sci_mode_t: f32,
         prog_mode: bool,
         prog_show_binary: bool,
+        convert_enabled: bool,
         rpn_enabled: bool,
         entries: &[HistoryEntry],
         now_unix_s: i64,
@@ -579,17 +605,19 @@ impl CalcLayout {
         let _ = lang;
         let t = sidebar_t.clamp(0.0, 1.0);
         let mt = sci_mode_t.clamp(0.0, 1.0);
+        let conv_on = convert_enabled && !prog_mode;
         let pane_w_dip = if prog_mode {
             PROG_WIDTH_DIP
         } else {
             BASIC_WIDTH_DIP + (SCI_WIDTH_DIP - BASIC_WIDTH_DIP) * mt
         };
         let body_w_dip = pane_w_dip + SIDEBAR_SPAN_DIP * t;
-        let rpn_extra = if !prog_mode && rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+        let rpn_extra = if !prog_mode && !conv_on && rpn_enabled { RPN_EXTRA_H_DIP } else { 0.0 };
+        let conv_extra = if conv_on { CONVERT_EXTRA_H_DIP } else { 0.0 };
         let body_h_dip = if prog_mode {
             PROG_HEIGHT_DIP + if prog_show_binary { PROG_BINARY_EXTRA_H_DIP } else { 0.0 }
         } else {
-            BASIC_HEIGHT_DIP + rpn_extra
+            BASIC_HEIGHT_DIP + rpn_extra + conv_extra
         };
         let bw = (body_w_dip * scale).round();
         let bh = (body_h_dip * scale).round();
@@ -655,7 +683,7 @@ impl CalcLayout {
         // Display band inside the active Basic / Scientific pane (shifted for RPN when enabled).
         let disp_x = main_origin_x + (16.0 * scale).round();
         let disp_w = ((pane_w_dip - 32.0) * scale).round().max(1.0);
-        let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if prog_mode {
+        let (rpn_z_rect, rpn_y_rect, sec_y_dip, prim_y_dip, rpn_pills) = if prog_mode || conv_on {
             (None, None, 38.0, 54.0, Vec::new())
         } else if rpn_enabled {
             let z_r = snap_rect(RectF::new(disp_x, (40.0 * scale).round(), disp_w, (14.0 * scale).round()));
@@ -697,12 +725,81 @@ impl CalcLayout {
             (42.0 * scale).round(),
         ));
         let angle_badge_rect = (!prog_mode && mt >= 0.5).then(|| {
+            let y_px = if conv_on {
+                (154.0 * scale).round()
+            } else {
+                (primary_display.bottom() - 16.0 * scale).round()
+            };
             snap_rect(RectF::new(
                 disp_x,
-                (primary_display.bottom() - 16.0 * scale).round(),
+                y_px,
                 (38.0 * scale).round(),
                 (16.0 * scale).round(),
             ))
+        });
+
+        let convert = conv_on.then(|| {
+            let card_x = (main_x_dip + PAD_DIP) * scale;
+            let card_w = (pane_w_dip - PAD_DIP * 2.0) * scale;
+            let cat_w = (pane_w_dip - PAD_DIP * 2.0 - 44.0).clamp(88.0, 148.0);
+            let category_btn = snap_rect(RectF::new(
+                card_x,
+                (39.0 * scale).round(),
+                (cat_w * scale).round(),
+                (16.0 * scale).round(),
+            ));
+            let status_rect = snap_rect(RectF::new(
+                category_btn.right() + 6.0 * scale,
+                (39.0 * scale).round(),
+                (card_x + card_w - (category_btn.right() + 6.0 * scale)).max(1.0),
+                (16.0 * scale).round(),
+            ));
+            let from_card = snap_rect(RectF::new(card_x, (58.0 * scale).round(), card_w, (42.0 * scale).round()));
+            let unit_w = (76.0 * scale).round();
+            let from_unit_btn = snap_rect(RectF::new(
+                from_card.x + 6.0 * scale,
+                from_card.y + 5.0 * scale,
+                unit_w,
+                (26.0 * scale).round(),
+            ));
+            let from_value_rect = snap_rect(RectF::new(
+                from_unit_btn.right() + 6.0 * scale,
+                from_card.y + 2.0 * scale,
+                (from_card.right() - 8.0 * scale - (from_unit_btn.right() + 6.0 * scale)).max(1.0),
+                from_card.height - 4.0 * scale,
+            ));
+
+            let to_card = snap_rect(RectF::new(card_x, (108.0 * scale).round(), card_w, (42.0 * scale).round()));
+            let to_unit_btn = snap_rect(RectF::new(
+                to_card.x + 6.0 * scale,
+                to_card.y + 11.0 * scale,
+                unit_w,
+                (26.0 * scale).round(),
+            ));
+            let to_value_rect = snap_rect(RectF::new(
+                to_unit_btn.right() + 6.0 * scale,
+                to_card.y + 2.0 * scale,
+                (to_card.right() - 8.0 * scale - (to_unit_btn.right() + 6.0 * scale)).max(1.0),
+                to_card.height - 4.0 * scale,
+            ));
+
+            let swap_btn = snap_rect(RectF::new(
+                from_unit_btn.center_x() - (12.0 * scale).round(),
+                (94.0 * scale).round(),
+                (24.0 * scale).round(),
+                (20.0 * scale).round(),
+            ));
+            ConvertLayout {
+                category_btn,
+                status_rect,
+                from_card,
+                from_unit_btn,
+                from_value_rect,
+                to_card,
+                to_unit_btn,
+                to_value_rect,
+                swap_btn,
+            }
         });
 
         // 4×5 Basic circular grid.
@@ -959,7 +1056,8 @@ impl CalcLayout {
             keys,
             sci_keys,
             prog,
-            rpn_enabled: !prog_mode && rpn_enabled,
+            convert,
+            rpn_enabled: !prog_mode && !conv_on && rpn_enabled,
         }
     }
 
@@ -1007,6 +1105,26 @@ impl CalcLayout {
         }
         if self.mode_btn.contains(x, y) {
             return Some(CalcHit::ModeButton);
+        }
+        if let Some(conv) = &self.convert {
+            if conv.swap_btn.contains(x, y) {
+                return Some(CalcHit::ConvertSwap);
+            }
+            if conv.category_btn.contains(x, y) {
+                return Some(CalcHit::ConvertCategory);
+            }
+            if conv.from_unit_btn.contains(x, y) {
+                return Some(CalcHit::ConvertFromUnit);
+            }
+            if conv.to_unit_btn.contains(x, y) {
+                return Some(CalcHit::ConvertToUnit);
+            }
+            if conv.from_card.contains(x, y) {
+                return Some(CalcHit::ConvertFromField);
+            }
+            if conv.to_card.contains(x, y) {
+                return Some(CalcHit::ConvertToField);
+            }
         }
         for &(pill, rect) in &self.rpn_pills {
             if rect.contains(x, y) {
@@ -1082,6 +1200,14 @@ impl CalcLayout {
             order.push(CalcHit::Trash);
         }
         order.push(CalcHit::ModeButton);
+        if self.convert.is_some() {
+            order.push(CalcHit::ConvertCategory);
+            order.push(CalcHit::ConvertFromUnit);
+            order.push(CalcHit::ConvertFromField);
+            order.push(CalcHit::ConvertSwap);
+            order.push(CalcHit::ConvertToUnit);
+            order.push(CalcHit::ConvertToField);
+        }
         for &(pill, _) in &self.rpn_pills {
             order.push(CalcHit::RpnPill(pill));
         }
@@ -1204,7 +1330,7 @@ mod tests {
     #[test]
     fn programmer_7x6_and_64bit_binary_dimensions_match_spec_exact() {
         let compact = CalcLayout::compute_all(
-            1.0, 0.0, 0.0, true, false, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
+            1.0, 0.0, 0.0, true, false, false, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
         );
         assert_eq!((compact.body_rect.width, compact.body_rect.height), (516.0, 456.0));
         let p = compact.prog.as_ref().unwrap();
@@ -1218,7 +1344,7 @@ mod tests {
         assert_eq!(compact.tab_order().len(), 54);
 
         let with_bin = CalcLayout::compute_all(
-            1.0, 0.0, 0.0, true, true, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
+            1.0, 0.0, 0.0, true, true, false, false, &[], 1_700_000_000, 0, 0.0, Language::EnUs,
         );
         assert_eq!((with_bin.body_rect.width, with_bin.body_rect.height), (516.0, 526.0));
         let pb = with_bin.prog.as_ref().unwrap();
@@ -1237,5 +1363,22 @@ mod tests {
         assert!(!ProgKey::Digit(8).is_enabled(ProgBase::Oct));
         assert!(!ProgKey::Digit(2).is_enabled(ProgBase::Bin));
         assert!(ProgKey::Digit(1).is_enabled(ProgBase::Bin));
+
+        // Convert overlay adds exactly 58 DIP height on Basic and Scientific.
+        let conv_basic = CalcLayout::compute_all(
+            1.0, 0.0, 0.0, false, false, true, false, &[], 1_700_000_000, 0, 0.0, Language::PtBr,
+        );
+        assert_eq!((conv_basic.body_rect.width, conv_basic.body_rect.height), (232.0, 436.0));
+        let cl = conv_basic.convert.unwrap();
+        assert_eq!(conv_basic.hit_test(cl.swap_btn.center_x(), cl.swap_btn.center_y()), Some(CalcHit::ConvertSwap));
+        assert_eq!(conv_basic.hit_test(cl.category_btn.center_x(), cl.category_btn.center_y()), Some(CalcHit::ConvertCategory));
+        assert_eq!(conv_basic.hit_test(cl.from_unit_btn.center_x(), cl.from_unit_btn.center_y()), Some(CalcHit::ConvertFromUnit));
+        assert_eq!(conv_basic.hit_test(cl.to_unit_btn.center_x(), cl.to_unit_btn.center_y()), Some(CalcHit::ConvertToUnit));
+        assert_eq!(conv_basic.hit_test(cl.from_value_rect.center_x(), cl.from_value_rect.center_y()), Some(CalcHit::ConvertFromField));
+        assert_eq!(conv_basic.hit_test(cl.to_value_rect.center_x(), cl.to_value_rect.center_y()), Some(CalcHit::ConvertToField));
+        let conv_sci = CalcLayout::compute_all(
+            1.0, 0.0, 1.0, false, false, true, false, &[], 1_700_000_000, 0, 0.0, Language::PtBr,
+        );
+        assert_eq!((conv_sci.body_rect.width, conv_sci.body_rect.height), (592.0, 436.0));
     }
 }

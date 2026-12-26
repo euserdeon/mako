@@ -3,6 +3,7 @@
 //!
 //! Zero OS, zero windowing, zero networking, and zero GPU dependencies.
 
+pub mod convert;
 pub mod decimal;
 pub mod engine;
 pub mod expr;
@@ -10,6 +11,7 @@ pub mod history;
 pub mod prefs;
 pub mod programmer;
 
+pub use convert::{ConvertField, ConvertState, RATES_STALE_SECS};
 pub use decimal::{
     AngleUnit, CalcDecimal, DecimalKind, FormatOptions, MAX_EXP, MAX_SIG_DIGITS, MIN_EXP,
     NumberSeparators, group_integer_digits,

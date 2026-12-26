@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use calc_core::{
     AngleUnit, BinaryOp, CalcDecimal, CalcMode, CalculatorEngine, CharView, ConstKind, FnLabels,
-    FormatOptions, HistoryEntry, PostfixOp, ProgBase, ProgOp, WordSize,
+    FormatOptions, HistoryEntry, PostfixOp, ProgBase, ProgOp, Token, WordSize,
 };
+use shell_core::converter::UnitCategory;
 use mako_chrome::WindowChromeState;
 use mako_ui::motion::{DampedSpring, MotionPreference};
 use mako_ui::widgets::button::ButtonPhysics;
@@ -116,6 +117,7 @@ struct SnapshotOpts {
     sci_mode_t: f32,
     prog_mode: bool,
     prog_show_binary: bool,
+    convert_enabled: bool,
     rpn_enabled: bool,
     tooltip_key: Option<SciKey>,
     hovered: Option<CalcHit>,
@@ -134,6 +136,7 @@ impl SnapshotOpts {
             sci_mode_t: 0.0,
             prog_mode: false,
             prog_show_binary: false,
+            convert_enabled: false,
             rpn_enabled: false,
             tooltip_key: None,
             hovered: None,
@@ -161,6 +164,7 @@ fn render_snapshot_with_text(
         opts.sci_mode_t,
         opts.prog_mode,
         opts.prog_show_binary,
+        opts.convert_enabled,
         opts.rpn_enabled,
         entries,
         NOW_UNIX_S,
@@ -238,6 +242,7 @@ fn render_snapshot_with_text(
         rpn_z: rpn_z_str.as_deref(),
         rpn_y: rpn_y_str.as_deref(),
         prog: opts.prog_mode.then_some(&engine.programmer),
+        convert: opts.convert_enabled.then_some(&engine.convert),
         tooltip,
         focused_window: true,
         modal_open: false,
@@ -430,6 +435,42 @@ fn calculator_snapshot() {
     eng_prog_oct.programmer.input_binary(ProgOp::Or);
     save("prog_dark_oct_1x.png", true, render_snapshot(&eng_prog_oct, &[], SnapshotOpts {
         prog_mode: true,
+        ..SnapshotOpts::basic(true, 1.0, 0.0)
+    }, None));
+
+    // Bidirectional Convert overlay snapshots (Currency live expr, Temperature Light, Fuel Sci).
+    let mut eng_conv_curr = CalculatorEngine::new();
+    eng_conv_curr.convert.enabled = true;
+    eng_conv_curr.convert.set_category(UnitCategory::Currency);
+    for d in [1u8, 5, 0] {
+        let _ = eng_conv_curr.convert.from_expr.push(Token::Digit(d));
+    }
+    let _ = eng_conv_curr.convert.from_expr.push(Token::Bin(BinaryOp::Add));
+    for t in [Token::Digit(4), Token::Digit(9), Token::Dot, Token::Digit(9), Token::Digit(0)] {
+        let _ = eng_conv_curr.convert.from_expr.push(t);
+    }
+    save("basic_dark_convert_2x.png", true, render_snapshot(&eng_conv_curr, &[], SnapshotOpts {
+        convert_enabled: true,
+        ..SnapshotOpts::basic(true, 2.0, 0.0)
+    }, None));
+
+    let mut eng_conv_temp = CalculatorEngine::new();
+    eng_conv_temp.convert.enabled = true;
+    eng_conv_temp.convert.set_category(UnitCategory::Temperature);
+    eng_conv_temp.convert.from_expr.set_from_decimal(CalcDecimal::from_i64(30));
+    save("basic_light_convert_1x.png", false, render_snapshot(&eng_conv_temp, &[], SnapshotOpts {
+        convert_enabled: true,
+        ..SnapshotOpts::basic(false, 1.0, 0.0)
+    }, None));
+
+    let mut eng_conv_fuel = CalculatorEngine::new();
+    eng_conv_fuel.mode = CalcMode::Scientific;
+    eng_conv_fuel.convert.enabled = true;
+    eng_conv_fuel.convert.set_category(UnitCategory::Fuel);
+    eng_conv_fuel.convert.from_expr.set_from_decimal(CalcDecimal::from_i64(20));
+    save("sci_dark_convert_1x.png", true, render_snapshot(&eng_conv_fuel, &[], SnapshotOpts {
+        sci_mode_t: 1.0,
+        convert_enabled: true,
         ..SnapshotOpts::basic(true, 1.0, 0.0)
     }, None));
 

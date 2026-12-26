@@ -3,6 +3,7 @@
 
 use shell_core::Language;
 
+use crate::convert::ConvertState;
 use crate::decimal::{AngleUnit, CalcDecimal, DecimalKind, FormatOptions, NumberSeparators};
 use crate::expr::{
     BinaryOp, ConstKind, DisplaySpan, ExprBuf, FnLabels, MAX_TOKENS, PostfixOp, Token, UnaryFn,
@@ -65,6 +66,7 @@ pub struct CalculatorEngine {
     rpn_lift_on_digit: bool,
     rng_state: u64,
     pub programmer: ProgrammerState,
+    pub convert: ConvertState,
     pub history: HistoryStore,
 }
 
@@ -94,6 +96,7 @@ impl CalculatorEngine {
             rpn_lift_on_digit: false,
             rng_state: 0xD1B5_4A32_D192_ED03,
             programmer: ProgrammerState::new(),
+            convert: ConvertState::new(),
             history: HistoryStore::default(),
         }
     }

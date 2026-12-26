@@ -6,6 +6,7 @@
 
 use calc_core::CalcMode;
 use shell_core::app_menus::{AppMenu, AppMenuRow};
+use shell_core::converter::UnitCategory;
 use shell_core::i18n::{calculator_strings_in, ui_strings};
 use shell_core::{DockTheme, Language, ScreenRect};
 
@@ -28,6 +29,89 @@ pub(crate) const CMD_HIST_DELETE: u32 = 13;
 pub(crate) const CMD_OVERFLOW_HISTORY: u32 = 20;
 pub(crate) const CMD_OVERFLOW_CLEAR_ALL: u32 = 21;
 pub(crate) const CMD_TOGGLE_RPN: u32 = 22;
+
+pub(crate) const CMD_CONV_CAT_BASE: u32 = 100;
+pub(crate) const CMD_CONV_REFRESH: u32 = 120;
+pub(crate) const CMD_CONV_UNIT_BASE: u32 = 200;
+
+/// Localized display name for each of the 15 Converter categories.
+pub(crate) fn category_label(cat: UnitCategory, lang: Language) -> &'static str {
+    let t = calculator_strings_in(lang);
+    match cat {
+        UnitCategory::Angle => t.cat_angle,
+        UnitCategory::Area => t.cat_area,
+        UnitCategory::Currency => t.cat_currency,
+        UnitCategory::Data => t.cat_data,
+        UnitCategory::Energy => t.cat_energy,
+        UnitCategory::Force => t.cat_force,
+        UnitCategory::Fuel => t.cat_fuel,
+        UnitCategory::Length => t.cat_length,
+        UnitCategory::Power => t.cat_power,
+        UnitCategory::Pressure => t.cat_pressure,
+        UnitCategory::Speed => t.cat_speed,
+        UnitCategory::Temperature => t.cat_temperature,
+        UnitCategory::Time => t.cat_time,
+        UnitCategory::Volume => t.cat_volume,
+        UnitCategory::Weight => t.cat_weight,
+    }
+}
+
+/// Builds the glass menu listing all 15 Converter categories (plus Currency Refresh).
+pub(crate) fn convert_category_entries(lang: Language, active: UnitCategory) -> Vec<GlassMenuEntry> {
+    let t = calculator_strings_in(lang);
+    let mut entries: Vec<GlassMenuEntry> = UnitCategory::ALL
+        .iter()
+        .map(|&cat| GlassMenuEntry::Item {
+            id: CMD_CONV_CAT_BASE + u32::from(cat.index()),
+            label: category_label(cat, lang).to_string(),
+            icon: GlassMenuIcon::None,
+            shortcut_text: None,
+            checked: cat == active,
+            destructive: false,
+            enabled: true,
+        })
+        .collect();
+    if active == UnitCategory::Currency {
+        entries.push(GlassMenuEntry::Separator);
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_CONV_REFRESH,
+            label: t.currency_refresh.to_string(),
+            icon: GlassMenuIcon::None,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+            enabled: true,
+        });
+    }
+    entries
+}
+
+/// Builds the scrollable glass menu listing every unit inside `cat` (up to 53 currencies).
+pub(crate) fn convert_unit_entries(cat: UnitCategory, active_idx: usize) -> Vec<GlassMenuEntry> {
+    cat.units()
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let label = if cat == UnitCategory::Currency {
+                match spec.currency_prefix {
+                    Some(p) => format!("{} ({})", spec.code, p.trim()),
+                    None => spec.code.to_string(),
+                }
+            } else {
+                spec.symbol.to_string()
+            };
+            GlassMenuEntry::Item {
+                id: CMD_CONV_UNIT_BASE + i as u32,
+                label,
+                icon: GlassMenuIcon::None,
+                shortcut_text: None,
+                checked: i == active_idx,
+                destructive: false,
+                enabled: true,
+            }
+        })
+        .collect()
+}
 
 /// Builds the Mode selector entries (`Basic`, `Scientific`, `Programmer`, `Convert`, `Math Notes`).
 /// Modes arriving in Etapas 3–5 remain visibly dimmed until implemented.
@@ -74,7 +158,7 @@ pub(crate) fn mode_menu_entries(
             shortcut_text: Some("Ctrl+Alt+C".to_string()),
             checked: convert_enabled,
             destructive: false,
-            enabled: false,
+            enabled: active_mode != CalcMode::Programmer,
         },
         GlassMenuEntry::Item {
             id: CMD_MATH_NOTES,
@@ -199,7 +283,7 @@ pub(crate) enum CalcMenuAction {
     Clear,
     ClearAll,
     SetMode(CalcMode),
-    ConvertPlaceholder,
+    ToggleConvert,
     MathNotesPlaceholder,
     ToggleHistory,
     ToggleRpn,
@@ -322,10 +406,10 @@ pub(crate) fn build_app_menus(
             .enabled_if(free),
         AppMenuRow::Separator,
         actions
-            .row(t.mode_convert, &CalcMenuAction::ConvertPlaceholder)
+            .row(t.mode_convert, &CalcMenuAction::ToggleConvert)
             .shown_on("Ctrl+Alt+C")
             .checked_if(state.convert_enabled)
-            .enabled_if(false),
+            .enabled_if(free && state.mode != CalcMode::Programmer),
         actions
             .row(t.mode_math_notes, &CalcMenuAction::MathNotesPlaceholder)
             .shown_on("Ctrl+Alt+M")
@@ -395,6 +479,7 @@ pub(crate) fn shortcut_card_lines(lang: Language) -> Vec<(String, String)> {
         (t.mode_basic.to_string(), "Ctrl+1".to_string()),
         (t.mode_scientific.to_string(), "Ctrl+2".to_string()),
         (t.mode_programmer.to_string(), "Ctrl+3".to_string()),
+        (t.shortcut_convert.to_string(), "Ctrl+Alt+C".to_string()),
         (t.shortcut_history.to_string(), "Ctrl+H".to_string()),
         (t.shortcut_rpn.to_string(), "Ctrl+R".to_string()),
         (t.shortcut_binary.to_string(), "Ctrl+B".to_string()),
@@ -443,7 +528,7 @@ mod tests {
             assert!(!testing::is_on(&menus, t.mode_basic));
             assert!(testing::can(&menus, t.mode_programmer));
             assert!(!testing::can(&menus, t.prog_show_binary));
-            assert!(!testing::can(&menus, t.mode_convert));
+            assert!(testing::can(&menus, t.mode_convert));
             assert!(!testing::can(&menus, t.mode_math_notes));
             assert!(testing::is_on(&menus, t.menu_show_history));
             assert!(testing::is_on(&menus, t.mode_rpn));

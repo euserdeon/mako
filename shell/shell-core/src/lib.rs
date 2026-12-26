@@ -60,7 +60,10 @@ pub use clips::{
     ClipboardPreferences, MAX_CLIPS, MAX_PINNED_CLIPS, arrange_clips, clip_kind_name, clip_title,
     clip_when, file_name_of, head_of_files, head_of_text, kind_of_text,
 };
-pub use converter::{ConversionResult, evaluate_conversion};
+pub use converter::{
+    ConversionResult, CurrencyRateLookup, UnitCategory, UnitSpec, convert_by_index,
+    evaluate_conversion,
+};
 pub use custom_icons::{CustomIcon, CustomIconStore};
 pub use defaults::DefaultsPreferences;
 pub use desktop::{DesktopPreferences, DesktopSort, DesktopStackBy};
