@@ -159,6 +159,67 @@ use super::tray::*;
 
     /// `panel` drawn at 1x with the pointer at `pointer`: its pixels, and the boxes it asked
     /// about the pointer being over.
+    /// Renders a compact `264×158` pill confirmation alert on CPU (zero GPU) into premul BGRA.
+    pub(crate) fn render_compact_alert_cpu_bgra(
+        title: &str,
+        body: &str,
+        confirm_label: &str,
+        cancel_label: &str,
+        confirm_rgb: (u8, u8, u8),
+        scale: f32,
+        dark: bool,
+    ) -> (usize, usize, Vec<u32>) {
+        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        let mut panel = ConfirmPanel {
+            title: title.to_string(),
+            body: body.to_string(),
+            confirm_label: confirm_label.to_string(),
+            cancel_label: cancel_label.to_string(),
+            destructive: false,
+            confirm_rgb_override: Some(confirm_rgb),
+            compact_pill: true,
+            other_label: String::new(),
+            confirmed: false,
+            other: false,
+            focus_idx: 1,
+            pressed: None,
+            ok_btn: zero,
+            cancel_btn: zero,
+            other_btn: zero,
+        };
+        let (dw, dh) = panel.size_dip();
+        let (w, h) = ((dw * scale).round() as usize, (dh * scale).round() as usize);
+        let mut buf = vec![0u32; w * h];
+        let r = mako_ui::geom::RectF::new(0.0, 0.0, w as f32, h as f32);
+        let rad = 26.0 * scale;
+        let bg = if dark { 0xEC_242428 } else { 0xEE_F4F4F8 };
+        let mut bg_canvas = mako_ui::Canvas::new(&mut buf, w, h);
+        bg_canvas.fill_rounded_rect(r, rad, bg);
+        bg_canvas.stroke_rounded_rect_specular(
+            r,
+            rad,
+            if dark { 0x48_FFFFFF } else { 0xC8_FFFFFF },
+            if dark { 0x18_FFFFFF } else { 0x20_000000 },
+        );
+        let mut fonts = PanelFonts::new(scale);
+        let mut canvas = PanelCanvas {
+            buf: &mut buf,
+            w,
+            h,
+            ox: 0.0,
+            oy: 0.0,
+            scale,
+            dark,
+            fonts: &mut fonts,
+            accent: (10, 132, 255),
+            ink: 1.0,
+            clip: None,
+            hot: Vec::new(),
+        };
+        panel.draw(&mut canvas, None);
+        (w, h, buf)
+    }
+
     fn drawn_with_pointer(
         panel: &mut dyn GlassPanelController,
         pointer: Option<(f32, f32)>,

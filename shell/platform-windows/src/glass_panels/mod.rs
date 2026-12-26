@@ -362,6 +362,8 @@ mod spotlight;
 mod tray;
 
 #[cfg(test)]
+pub(crate) use tests::render_compact_alert_cpu_bgra;
+#[cfg(test)]
 mod tests;
 
 pub use agenda::show_live_agenda_timer_panel;

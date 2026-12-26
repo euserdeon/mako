@@ -4,6 +4,8 @@ pub(crate) mod layered_host;
 pub(crate) mod layout;
 pub(crate) mod menus;
 pub(crate) mod scene;
+#[cfg(test)]
+mod snapshots;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
