@@ -148,8 +148,9 @@ impl Default for CalcDecimal {
 impl fmt::Debug for CalcDecimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            DecimalKind::Undefined => f.write_str("CalcDecimal(Undefined)"),
-            DecimalKind::Error => f.write_str("CalcDecimal(Error)"),
+            DecimalKind::Undefined | DecimalKind::Error => {
+                f.debug_tuple("CalcDecimal").field(&self.kind).finish()
+            }
             DecimalKind::Finite => write!(
                 f,
                 "CalcDecimal({}{}e{})",
