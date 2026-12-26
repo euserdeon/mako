@@ -712,6 +712,8 @@ catalog! {
         defaults_activity_section,
         defaults_activity_shortcut,
         defaults_activity_shortcut_hint,
+        defaults_calculator_key,
+        defaults_calculator_key_hint,
         defaults_activity_system,
         defaults_activity_system_hint,
         defaults_media_section,

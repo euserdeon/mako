@@ -5,6 +5,7 @@
 //! - `Win+Tab` → Mission Control (in place of Windows Task View), only when asked for in Settings
 //! - `Win+.` → Mako's emojis (Windows' own stay at `Win+;`)
 //! - `Win+V` → Mako's clipboard history (in place of Windows' own)
+//! - Calculator key (`VK_LAUNCH_APP2`) → Mako Calculator (opt-in in Settings)
 //!
 //! Safety invariants:
 //! - One lightweight `WH_KEYBOARD_LL` thread handles all enabled shortcuts; when every toggle is
@@ -51,6 +52,8 @@ pub const WM_APP_MISSION_KEY: u32 = 0x8000 + 61;
 pub const WM_APP_EMOJI_KEY: u32 = 0x8000 + 62;
 /// Posted to the Dock's window for `Win+V`.
 pub const WM_APP_CLIPBOARD_KEY: u32 = 0x8000 + 63;
+/// Posted to the Dock's window for the keyboard's Calculator key (`VK_LAUNCH_APP2`).
+pub const WM_APP_CALCULATOR_KEY: u32 = 0x8000 + 64;
 
 /// A key no keyboard has and Windows assigns to nothing (as AutoHotkey suggests for masking Win).
 const MASK_VK: u16 = 0xE8;
@@ -68,9 +71,12 @@ const FLAG_ACTIVITY_CTRL_SHIFT_ESC: u8 = 1 << 2;
 const FLAG_MISSION_WIN_TAB: u8 = 1 << 3;
 const FLAG_EMOJI_WIN_DOT: u8 = 1 << 4;
 const FLAG_CLIPBOARD_WIN_V: u8 = 1 << 5;
+const FLAG_CALCULATOR_KEY: u8 = 1 << 6;
 
 /// The V key.
 const KEY_V: u16 = 0x56;
+/// The hardware Calculator media key (`VK_LAUNCH_APP2`).
+const VK_LAUNCH_APP2: u16 = 0xB7;
 
 /// Which system shortcuts Mako should currently intercept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,6 +93,8 @@ pub struct ShortcutConfig {
     pub emoji_win_dot: bool,
     /// `Win+V` opens Mako's clipboard history instead of Windows' own.
     pub clipboard_win_v: bool,
+    /// The keyboard's Calculator key (`VK_LAUNCH_APP2`) opens Mako Calculator.
+    pub calculator_key: bool,
 }
 
 impl ShortcutConfig {
@@ -98,6 +106,7 @@ impl ShortcutConfig {
             || self.mission_win_tab
             || self.emoji_win_dot
             || self.clipboard_win_v
+            || self.calculator_key
     }
 
     const fn to_bits(self) -> u8 {
@@ -125,6 +134,10 @@ impl ShortcutConfig {
             FLAG_CLIPBOARD_WIN_V
         } else {
             0
+        }) | (if self.calculator_key {
+            FLAG_CALCULATOR_KEY
+        } else {
+            0
         })
     }
 
@@ -136,6 +149,7 @@ impl ShortcutConfig {
             mission_win_tab: (bits & FLAG_MISSION_WIN_TAB) != 0,
             emoji_win_dot: (bits & FLAG_EMOJI_WIN_DOT) != 0,
             clipboard_win_v: (bits & FLAG_CLIPBOARD_WIN_V) != 0,
+            calculator_key: (bits & FLAG_CALCULATOR_KEY) != 0,
         }
     }
 }
@@ -174,6 +188,8 @@ pub(crate) enum ShortcutDecision {
     /// Suppress `V` down during `Win+V` and open the clipboard history (the `Win` release is
     /// masked).
     TriggerClipboard,
+    /// Suppress `VK_LAUNCH_APP2` down and open Mako Calculator.
+    TriggerCalculator,
     /// Suppress `Win` release after an intercepted `Win+E` chord and inject a masked release so
     /// Start stays shut.
     MaskWinReleaseOnly,
@@ -192,6 +208,7 @@ pub(crate) struct ShortcutTracker {
     swallowed_tab: bool,
     swallowed_dot: bool,
     swallowed_v: bool,
+    swallowed_calc: bool,
 }
 
 impl ShortcutTracker {
@@ -205,6 +222,7 @@ impl ShortcutTracker {
             || self.swallowed_tab
             || self.swallowed_dot
             || self.swallowed_v
+            || self.swallowed_calc
     }
 
     /// Updates state for `key` under `config` and returns what the hook should do.
@@ -236,6 +254,10 @@ impl ShortcutTracker {
 
         if key.vk == KEY_V {
             return self.handle_v_key(key, config);
+        }
+
+        if key.vk == VK_LAUNCH_APP2 {
+            return self.handle_calc_key(key, config);
         }
 
         // Any other key pressed while Win is held turns it into a normal Windows shortcut.
@@ -401,6 +423,32 @@ impl ShortcutTracker {
             ShortcutDecision::Pass
         }
     }
+
+    fn handle_calc_key(&mut self, key: KeyStroke, config: ShortcutConfig) -> ShortcutDecision {
+        if key.down {
+            if self.win_held.is_some() {
+                self.win_lone = false;
+                self.win_swallowed_chord = false;
+                self.swallowed_calc = false;
+                return ShortcutDecision::Pass;
+            }
+            if config.calculator_key && !key.ctrl && !key.alt && !key.shift {
+                if self.swallowed_calc {
+                    return ShortcutDecision::Swallow;
+                }
+                self.swallowed_calc = true;
+                return ShortcutDecision::TriggerCalculator;
+            }
+            // Self-heal if an earlier Calculator key-up was lost across a secure desktop.
+            self.swallowed_calc = false;
+            ShortcutDecision::Pass
+        } else if self.swallowed_calc {
+            self.swallowed_calc = false;
+            ShortcutDecision::Swallow
+        } else {
+            ShortcutDecision::Pass
+        }
+    }
 }
 
 /// The Dock window notified of intercepted shortcuts (`0`: none).
@@ -429,6 +477,7 @@ thread_local! {
             swallowed_tab: false,
             swallowed_dot: false,
             swallowed_v: false,
+            swallowed_calc: false,
         })
     };
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -509,11 +558,12 @@ unsafe extern "system" fn keyboard_hook_proc(
         let relevant = is_win
             || tracker.is_win_held()
             || vk == VK_ESCAPE.0
+            || vk == VK_LAUNCH_APP2
             || ([VK_E.0, VK_TAB.0, VK_OEM_PERIOD.0, KEY_V].contains(&vk) && tracker.has_swallowed());
 
         if relevant {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let ours = [VK_E.0, VK_ESCAPE.0, VK_TAB.0, VK_OEM_PERIOD.0, KEY_V].contains(&vk);
+            let ours = [VK_E.0, VK_ESCAPE.0, VK_TAB.0, VK_OEM_PERIOD.0, KEY_V, VK_LAUNCH_APP2].contains(&vk);
             let need_mods = down && (is_win || ours);
             let stroke = KeyStroke {
                 vk,
@@ -561,6 +611,10 @@ unsafe extern "system" fn keyboard_hook_proc(
                 }
                 ShortcutDecision::TriggerClipboard => {
                     post_to_dock(target, WM_APP_CLIPBOARD_KEY);
+                    return LRESULT(1);
+                }
+                ShortcutDecision::TriggerCalculator => {
+                    post_to_dock(target, WM_APP_CALCULATOR_KEY);
                     return LRESULT(1);
                 }
             }
@@ -705,6 +759,7 @@ mod tests {
         mission_win_tab: true,
         emoji_win_dot: true,
         clipboard_win_v: true,
+        calculator_key: true,
     };
     const KEY_TAB: u16 = VK_TAB.0;
     const KEY_DOT: u16 = VK_OEM_PERIOD.0;
@@ -743,12 +798,29 @@ mod tests {
 
     #[test]
     fn config_bits_round_trip_every_combination() {
-        for bits in 0..1u8 << 6 {
+        for bits in 0..1u8 << 7 {
             let cfg = ShortcutConfig::from_bits(bits);
             assert_eq!(cfg.to_bits(), bits);
             assert_eq!(cfg.any_enabled(), bits != 0);
         }
-        assert_eq!(ALL.to_bits(), (1 << 6) - 1);
+        assert_eq!(ALL.to_bits(), (1 << 7) - 1);
+    }
+
+    #[test]
+    fn calculator_key_triggers_only_when_enabled_and_unmodified() {
+        use ShortcutDecision::*;
+        assert_eq!(
+            follow(&[press(VK_LAUNCH_APP2), repeat(VK_LAUNCH_APP2), release(VK_LAUNCH_APP2)], ALL),
+            [TriggerCalculator, Swallow, Swallow]
+        );
+        let off = ShortcutConfig { calculator_key: false, ..ALL };
+        assert_eq!(follow(&[press(VK_LAUNCH_APP2), release(VK_LAUNCH_APP2)], off), [Pass, Pass]);
+        let shifted = KeyStroke { shift: true, ..press(VK_LAUNCH_APP2) };
+        assert_eq!(follow(&[shifted, release(VK_LAUNCH_APP2)], ALL), [Pass, Pass]);
+        assert_eq!(
+            follow(&[press(WIN), press(VK_LAUNCH_APP2), release(VK_LAUNCH_APP2), release(WIN)], ALL),
+            [Pass, Pass, Pass, Pass]
+        );
     }
 
     #[test]
@@ -934,6 +1006,7 @@ mod tests {
             mission_win_tab: false,
             emoji_win_dot: false,
             clipboard_win_v: false,
+            calculator_key: false,
         };
         assert_eq!(
             follow(&[esc_cs, release(KEY_ESC)], without_activity),

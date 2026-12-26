@@ -259,6 +259,7 @@ mako-ctl: steuert das laufende Mako, solange Einstellungen \u{2192} Allgemein \u
   launcher open|close [--display N]       der Launcher
   switcher open|next|previous|pick|close  Alt+Tab (open nimmt --display N)
   settings open [SEITE]|close             die Einstellungen
+  calculator open|close                   den Rechner
   window activate|minimize|restore HWND   ein Fenster, das das Dock aufführt
   dock show|hide|auto                     das Dock, höchstens eine Minute lang
   trace SEKUNDEN                          schreibt jedes Bild in die Protokolle (bis 60)
@@ -975,6 +976,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_section: "Aktivitätsanzeige",
     defaults_activity_shortcut: "Ctrl+Shift+Esc ersetzen",
     defaults_activity_shortcut_hint: "Öffnet die Aktivitätsanzeige von Mako statt des Task-Managers von Windows",
+    defaults_calculator_key: "Rechner-Taste ersetzen",
+    defaults_calculator_key_hint: "Öffnet Mako-Rechner mit der Rechner-Taste der Tastatur",
     defaults_activity_system: "Task-Manager von Windows ersetzen",
     defaults_activity_system_hint: "Leitet taskmgr.exe systemweit um (braucht einen Administrator)",
     defaults_media_section: "Medienwiedergabe",

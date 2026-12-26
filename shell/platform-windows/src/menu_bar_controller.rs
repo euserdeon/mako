@@ -1150,6 +1150,10 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
             spawn_open_media(MediaMessage::Focus);
             TopBarEffect::ActivatedExternal
         }
+        SpotlightAction::OpenCalculator { expr } => {
+            crate::tracker::spawn_open_calculator(shell_ipc::CalculatorMessage::OpenExpression { expr });
+            TopBarEffect::ActivatedExternal
+        }
         SpotlightAction::SetTheme(interface) => TopBarEffect::SetInterfaceTheme(interface),
         SpotlightAction::ToggleDnd => {
             let next = !query_dnd_enabled();

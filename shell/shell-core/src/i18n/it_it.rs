@@ -259,6 +259,7 @@ mako-ctl: controlla il Mako aperto, con Impostazioni \u{2192} Generali \u{2192} 
   launcher open|close [--display N]       il Launcher
   switcher open|next|previous|pick|close  Alt+Tab (open accetta --display N)
   settings open [PAGINA]|close            le Impostazioni
+  calculator open|close                   la Calcolatrice
   window activate|minimize|restore HWND   una finestra elencata dal Dock
   dock show|hide|auto                     il Dock, per un minuto al massimo
   trace SECONDI                           scrive ogni fotogramma nei log (fino a 60)
@@ -975,6 +976,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     defaults_activity_section: "Monitoraggio Attività",
     defaults_activity_shortcut: "Sostituisci Ctrl+Maiusc+Esc",
     defaults_activity_shortcut_hint: "Apre Monitoraggio Attività di Mako al posto di Gestione attività di Windows",
+    defaults_calculator_key: "Sostituisci tasto Calcolatrice",
+    defaults_calculator_key_hint: "Apre Calcolatrice di Mako con il tasto Calcolatrice della tastiera",
     defaults_activity_system: "Sostituisci Gestione attività di Windows",
     defaults_activity_system_hint: "Reindirizza taskmgr.exe in tutto il sistema (serve un amministratore)",
     defaults_media_section: "Lettore multimediale",

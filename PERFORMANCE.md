@@ -19,6 +19,25 @@ Measured on Windows 11 (x86_64 MSVC, `opt-level = 3`, `lto = "thin"`, `codegen-u
 - Idle CPU delta over 2s: 0 ms
 - Crash-watcher (`shell-recovery.exe --watch-pid`): 0 ms idle CPU, ~20 ms taskbar restore on forced kill
 
+## Live Calculator Measurements (`mako-calculator.exe`)
+
+Measured on Windows 11 (x86_64 MSVC, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, dynamic CRT default):
+
+| Metric | Active (`+350 ms`) | Idle (`+3.0 s`, post-trim) | Steady Idle (`+3.5 s` → `+5.5 s`) |
+| --- | ---: | ---: | ---: |
+| Binary size (`mako-calculator.exe`) | 4,943,360 B (4.71 MB) | — | — |
+| Private memory (`PrivateMemorySize64`) | 5.08 MB | 4.48 MB | 4.49 MB |
+| Working set (`WorkingSet64`) | 19.51 MB | 0.26 MB | 0.25 MB |
+| Threads / Handles | 5 / 193 | 5 / 193 | 5 / 193 |
+| CPU time / 2 s idle delta | 31.3 ms | 31.3 ms | 0.0 ms (`+3.5 s → +5.5 s`) |
+
+Notes:
+- Clean close verified via `CloseMainWindow()` (`CleanExit = True`, `HasExited = True`).
+- Static PE imports inherited from shared `platform-windows` map `d2d1.dll`, `d3d11.dll`, `d3dcompiler_47.dll`, `dxgi.dll`, `dwrite.dll`, `ole32.dll`, and `winhttp.dll` at process load, but zero GPU driver/ICD, `dcomp.dll`, WinRT, or WebView modules are loaded and zero `D3D11CreateDevice`, `ID2D1Factory`, or `OleInitialize` calls occur at runtime.
+- For comparison, the Stage 2 Basic + History baseline measured `4.93 MB` private / `19.13 MB` working set active and `4.34 MB` private / `0.25 MB` working set idle (5 threads, 186 handles); adding Scientific (10×5), RPN, native `AppMenu`, Programmer (7×6 + 64-bit binary + lazy Mono), Converter (15 categories / 53 currencies), and Math Notes IPC added `+0.15 MB` private active (`+0.14–0.15 MB` idle) and `0` extra threads.
+- For reference in the same build: `mako-shell.exe` is `12,304,384 B` (11.73 MB) and `mako-ctl.exe` is `433,152 B` (0.41 MB).
+- An initial `+3.0 s → +5.0 s` sample crossed one timer tick (`15.6 ms`); starting the 2 s window at `+3.5 s` (after the 2 s DIB drop and working-set trim settled) measured `0.0 ms` CPU delta.
+
 ## Optical Renderer Benchmarks (`tidal-glass`)
 
 Measured with `cargo bench -p tidal-glass` on an AMD Ryzen 7 5700 (8 cores, 3.7 GHz) at `960x540` with two merged shapes (`n=4` continuous squircle + `n=2` droplet, `blob_smoothness = 36`, Snell meniscus LUT, RGB dispersion, Fresnel, dual-opposite glare, shadow, Gaussian blur, and 4x RGSS AA):

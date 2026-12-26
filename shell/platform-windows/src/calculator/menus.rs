@@ -167,7 +167,7 @@ pub(crate) fn mode_menu_entries(
             shortcut_text: Some("Ctrl+Alt+M".to_string()),
             checked: false,
             destructive: false,
-            enabled: false,
+            enabled: true,
         },
         GlassMenuEntry::Separator,
         GlassMenuEntry::Item {
@@ -211,7 +211,7 @@ pub(crate) fn history_context_entries(lang: Language) -> Vec<GlassMenuEntry> {
             shortcut_text: None,
             checked: false,
             destructive: false,
-            enabled: false,
+            enabled: true,
         },
         GlassMenuEntry::Separator,
         GlassMenuEntry::Item {
@@ -284,7 +284,7 @@ pub(crate) enum CalcMenuAction {
     ClearAll,
     SetMode(CalcMode),
     ToggleConvert,
-    MathNotesPlaceholder,
+    OpenMathNotes,
     ToggleHistory,
     ToggleRpn,
     ToggleBinaryPanel,
@@ -411,9 +411,9 @@ pub(crate) fn build_app_menus(
             .checked_if(state.convert_enabled)
             .enabled_if(free && state.mode != CalcMode::Programmer),
         actions
-            .row(t.mode_math_notes, &CalcMenuAction::MathNotesPlaceholder)
+            .row(t.mode_math_notes, &CalcMenuAction::OpenMathNotes)
             .shown_on("Ctrl+Alt+M")
-            .enabled_if(false),
+            .enabled_if(free),
         AppMenuRow::Separator,
         actions
             .row(t.menu_show_history, &CalcMenuAction::ToggleHistory)
@@ -480,6 +480,7 @@ pub(crate) fn shortcut_card_lines(lang: Language) -> Vec<(String, String)> {
         (t.mode_scientific.to_string(), "Ctrl+2".to_string()),
         (t.mode_programmer.to_string(), "Ctrl+3".to_string()),
         (t.shortcut_convert.to_string(), "Ctrl+Alt+C".to_string()),
+        (t.shortcut_math_notes.to_string(), "Ctrl+Alt+M".to_string()),
         (t.shortcut_history.to_string(), "Ctrl+H".to_string()),
         (t.shortcut_rpn.to_string(), "Ctrl+R".to_string()),
         (t.shortcut_binary.to_string(), "Ctrl+B".to_string()),
@@ -529,7 +530,7 @@ mod tests {
             assert!(testing::can(&menus, t.mode_programmer));
             assert!(!testing::can(&menus, t.prog_show_binary));
             assert!(testing::can(&menus, t.mode_convert));
-            assert!(!testing::can(&menus, t.mode_math_notes));
+            assert!(testing::can(&menus, t.mode_math_notes));
             assert!(testing::is_on(&menus, t.menu_show_history));
             assert!(testing::is_on(&menus, t.mode_rpn));
             assert!(testing::is_on(&menus, t.menu_thousands));

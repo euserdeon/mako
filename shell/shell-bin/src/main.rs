@@ -72,9 +72,10 @@ mod windows_app {
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, started_app, spawn_notify_activity, spawn_notify_calendar,
-        spawn_notify_media, spawn_notify_notes,
+        spawn_notify_calculator, spawn_notify_media, spawn_notify_notes,
         spawn_notify_finder, spawn_notify_finder_language,
-        spawn_notify_settings, spawn_open_activity, spawn_open_or_launch_finder,
+        spawn_notify_settings, spawn_open_activity, spawn_open_calculator,
+        spawn_open_or_launch_finder,
         spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         spawn_show_in_finder_or_explorer,
@@ -100,8 +101,8 @@ mod windows_app {
         ControlCommand, ControlReply, DockHold, DockState, Refusal, SwitcherStep, WindowAction,
     };
     use shell_ipc::{
-        ActivityMessage, DockMessage, FinderMessage, IpcThemeMode, SettingsMessage,
-        default_pipe_name, send_dock_message,
+        ActivityMessage, CalculatorMessage, DockMessage, FinderMessage, IpcThemeMode,
+        SettingsMessage, default_pipe_name, send_dock_message,
     };
     use shell_ports::{AppBarHost, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
@@ -185,6 +186,7 @@ mod windows_app {
             mission_win_tab: appearance.mission_control.win_tab,
             emoji_win_dot: appearance.defaults.emoji_win_dot,
             clipboard_win_v: appearance.clipboard.win_v,
+            calculator_key: appearance.defaults.calculator_key,
         }
     }
 
@@ -1823,6 +1825,12 @@ mod windows_app {
                 },
                 ControlCommand::Settings { open: false, .. } => {
                     spawn_tell_settings(SettingsMessage::Close);
+                }
+                ControlCommand::Calculator { open: true } => {
+                    spawn_open_calculator(CalculatorMessage::Focus);
+                }
+                ControlCommand::Calculator { open: false } => {
+                    spawn_open_calculator(CalculatorMessage::Close);
                 }
                 ControlCommand::Window { action, hwnd } => {
                     self.control_window(action, WindowId(hwnd))?;
@@ -3610,6 +3618,7 @@ mod windows_app {
                     // Calendar and Activity Monitor follow: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
                     spawn_notify_notes(appearance);
+                    spawn_notify_calculator(appearance);
                     spawn_notify_activity(appearance);
                     spawn_notify_media(appearance);
                     if let Some(desktop) = &main.desktop {
@@ -5668,6 +5677,12 @@ mod windows_app {
                         close_launcher(false);
                     }
                     spawn_open_activity(ActivityMessage::Focus);
+                }
+                DockWindowEvent::CalculatorKey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
+                    spawn_open_calculator(CalculatorMessage::Focus);
                 }
                 DockWindowEvent::MissionKey => {
                     if launcher_open() {

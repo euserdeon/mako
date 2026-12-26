@@ -69,6 +69,8 @@ pub(super) enum DefaultsControl {
     FinderSystem,
     /// Intercept `Ctrl+Shift+Esc` to open Mako Activity Monitor.
     ActivityShortcut,
+    /// Intercept the keyboard's Calculator key (`VK_LAUNCH_APP2`) to open Mako Calculator.
+    CalculatorKey,
     /// Register Mako Activity Monitor as the Windows Task Manager IFEO debugger (`HKLM`).
     ActivitySystem,
     /// Register Mako Media in `HKCU` for Windows Open With and Default Apps.
@@ -99,6 +101,7 @@ impl DefaultsControl {
                 !general.finder_available && !general.finder_system_default,
             ),
             Self::ActivityShortcut => (prefs.activity_ctrl_shift_esc, false),
+            Self::CalculatorKey => (prefs.calculator_key, false),
             Self::ActivitySystem => (
                 general.activity_system_default,
                 !general.activity_available && !general.activity_system_default,
@@ -128,6 +131,7 @@ impl DefaultsControl {
             Self::ActivityShortcut => {
                 prefs.activity_ctrl_shift_esc = !prefs.activity_ctrl_shift_esc;
             }
+            Self::CalculatorKey => prefs.calculator_key = !prefs.calculator_key,
             Self::EmojiKey => prefs.emoji_win_dot = !prefs.emoji_win_dot,
             Self::EmojiNoto => prefs.emoji_noto = !prefs.emoji_noto,
             Self::FinderSystem
@@ -263,6 +267,11 @@ pub(super) fn parts(t: &'static SettingsStrings) -> [Part; 7] {
                     t.window_buttons_left,
                     t.window_buttons_left_hint,
                 ),
+                sw(
+                    Control::Defaults(DefaultsControl::CalculatorKey),
+                    t.defaults_calculator_key,
+                    t.defaults_calculator_key_hint,
+                ),
             ],
         },
         clips_card::part(t),
@@ -329,6 +338,13 @@ mod tests {
 
         assert!(DefaultsControl::ActivityShortcut.toggle_runtime(&mut prefs));
         assert!(prefs.activity_ctrl_shift_esc);
+
+        assert_eq!(
+            DefaultsControl::CalculatorKey.toggle_state(&prefs, missing_bins),
+            Some((false, false))
+        );
+        assert!(DefaultsControl::CalculatorKey.toggle_runtime(&mut prefs));
+        assert!(prefs.calculator_key);
 
         // Missing sibling binaries dim off-state OS switches, but keep an already-on switch
         // undimmed so the user can always turn it off.

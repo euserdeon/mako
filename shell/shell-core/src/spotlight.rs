@@ -12,7 +12,7 @@ use crate::calendar::{
     active_timers, calendar_strings, next_timed_event, search_events,
 };
 use crate::converter::evaluate_conversion;
-use crate::i18n::{Language, fill, settings_strings, ui_strings};
+use crate::i18n::{Language, calculator_strings_in, fill, settings_strings, ui_strings};
 use crate::menu_bar::{SpotlightItem, SpotlightItemKind, evaluate_calculator_expr, fuzzy_score};
 use crate::policy::should_show_in_dock;
 use crate::window::{WindowId, WindowInfo};
@@ -56,6 +56,8 @@ pub enum SpotlightAction {
     OpenActivityMonitor,
     /// Open Mako Media.
     OpenMediaPlayer,
+    /// Open Mako Calculator preloaded with `expr`.
+    OpenCalculator { expr: String },
     /// Open a folder directly inside Mako Finder.
     OpenFinderPath(String),
     /// Switch Mako's interface theme live.
@@ -154,6 +156,15 @@ pub fn build_spotlight_results(
             title: format!("= {calc}"),
             subtitle: format!("{}  •  {}", ui.search_calculator, ui.search_copy_hint),
             action: SpotlightAction::CopyText(calc),
+            accent_rgb: None,
+        });
+        top.push(SpotlightEntry {
+            kind: SpotlightItemKind::Calculator,
+            title: calculator_strings_in(lang).app_name.to_string(),
+            subtitle: trimmed.to_string(),
+            action: SpotlightAction::OpenCalculator {
+                expr: trimmed.to_string(),
+            },
             accent_rgb: None,
         });
     } else if let Some(conv) = evaluate_conversion(trimmed) {

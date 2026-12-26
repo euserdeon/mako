@@ -2791,6 +2791,7 @@ mod tests {
             finder_for_mako_folders: false,
             finder_in_every_app: false,
             activity_ctrl_shift_esc: true,
+            calculator_key: true,
             emoji_win_dot: false,
             emoji_noto: false,
         };
