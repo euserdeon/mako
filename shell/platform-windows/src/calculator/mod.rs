@@ -3,6 +3,7 @@
 pub(crate) mod layered_host;
 pub(crate) mod layout;
 pub(crate) mod menus;
+pub(crate) mod rates;
 pub(crate) mod scene;
 #[cfg(test)]
 mod snapshots;
