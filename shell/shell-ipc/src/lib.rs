@@ -362,6 +362,53 @@ impl MediaMessage {
     }
 }
 
+/// Target calculator mode sent over `\\.\pipe\mako-calculator-<user>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalculatorMode {
+    Basic,
+    Scientific,
+    Programmer,
+}
+
+/// Messages sent to Mako Calculator (`\\.\pipe\mako-calculator-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+// One at a time is read off the pipe and gone: not worth a box.
+#[allow(clippy::large_enum_variant)]
+pub enum CalculatorMessage {
+    /// Bring the existing Calculator window forward (single instance).
+    Focus,
+    /// Load a validated arithmetic expression into the Calculator display.
+    OpenExpression { expr: String },
+    /// Switch the active Calculator mode.
+    SetMode { mode: CalculatorMode },
+    /// The shell's appearance changed (theme, accent, glass, language, reduce motion).
+    AppearanceChanged { appearance: Appearance },
+    /// Close the Calculator window cleanly.
+    Close,
+}
+
+impl CalculatorMessage {
+    /// Maximum byte length accepted for an incoming `OpenExpression` string.
+    pub const MAX_EXPR_BYTES: usize = 160;
+
+    /// Decodes and validates one `CalculatorMessage`.
+    pub fn decode(line: &[u8]) -> Result<Self, Refusal> {
+        let message: Self = decode_message(line)?;
+        match &message {
+            Self::OpenExpression { expr }
+                if expr.trim().is_empty()
+                    || expr.len() > Self::MAX_EXPR_BYTES
+                    || expr.chars().any(char::is_control) =>
+            {
+                Err(Refusal::Malformed)
+            }
+            _ => Ok(message),
+        }
+    }
+}
+
 fn sanitize_username(username: &str) -> String {
     let sanitized: String = username
         .chars()
@@ -434,6 +481,12 @@ pub fn media_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-media-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-calculator-<user>`.
+pub fn calculator_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-calculator-{suffix}")
+}
+
 fn current_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -483,6 +536,11 @@ pub fn default_desktop_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-media-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_media_pipe_name() -> String {
     media_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-calculator-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_calculator_pipe_name() -> String {
+    calculator_pipe_name_for_user(&current_user())
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -582,6 +640,11 @@ pub fn send_space_message(pipe_path: &str, msg: &SpaceMessage) -> Result<(), Ipc
 
 /// Sends a single `MediaMessage` to a listening Mako Media named pipe.
 pub fn send_media_message(pipe_path: &str, msg: &MediaMessage) -> Result<(), IpcError> {
+    say(pipe_path, msg).map(|_| ())
+}
+
+/// Sends a single `CalculatorMessage` to a listening Mako Calculator named pipe.
+pub fn send_calculator_message(pipe_path: &str, msg: &CalculatorMessage) -> Result<(), IpcError> {
     say(pipe_path, msg).map(|_| ())
 }
 
@@ -687,6 +750,32 @@ mod tests {
         takes(ActivityMessage::AppearanceChanged { appearance });
         takes(SpaceMessage::AppearanceChanged { appearance });
         takes(DesktopMessage::AppearanceChanged { appearance });
+        takes(CalculatorMessage::AppearanceChanged { appearance });
+        takes(CalculatorMessage::SetMode {
+            mode: CalculatorMode::Scientific,
+        });
+        assert_eq!(
+            calculator_pipe_name_for_user("Daniel S"),
+            r"\\.\pipe\mako-calculator-daniel_s"
+        );
+        let ok_expr = encode_line(&CalculatorMessage::OpenExpression {
+            expr: "200+15%".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            CalculatorMessage::decode(ok_expr.as_bytes()),
+            Ok(CalculatorMessage::OpenExpression {
+                expr: "200+15%".into(),
+            })
+        );
+        let bad_expr = encode_line(&CalculatorMessage::OpenExpression {
+            expr: "   ".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            CalculatorMessage::decode(bad_expr.as_bytes()),
+            Err(Refusal::Malformed)
+        );
     }
 
     #[test]
