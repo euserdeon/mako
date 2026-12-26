@@ -6,9 +6,11 @@
 //! fade mask, and on-demand `tidal-glass` floating History sidebar (`GlassKeep`).
 
 use calc_core::{
-    AngleUnit, BinaryOp, CharView, DecimalKind, DisplayState, HistoryBucket, HistoryEntry,
-    NumberSeparators, ProgBase, ProgOp, ProgrammerState,
+    AngleUnit, BinaryOp, CharView, ConvertField, ConvertState, DecimalKind, DisplayState,
+    FnLabels, FormatOptions, HistoryBucket, HistoryEntry, NumberSeparators, ProgBase, ProgOp,
+    ProgrammerState,
 };
+use shell_core::converter::UnitCategory;
 use mako_chrome::{
     ChromeClipRect, ChromeThemeMode, TrafficLightPalette, TrafficLightRasterCache,
     WindowChromeState, render_traffic_lights,
@@ -24,9 +26,10 @@ use shell_core::{GlassProfile, Language, ScreenRect};
 
 use super::layered_host::{WINDOW_RADIUS_DIP, integrated_shadow_alpha};
 use super::layout::{
-    BasicKey, CalcHit, CalcLayout, DISPLAY_FADE_DIP, HistoryItemLayout, KeyRole, ProgKey,
-    ProgToggle, SIDEBAR_RADIUS_DIP, SciKey,
+    BasicKey, CalcHit, CalcLayout, ConvertLayout, DISPLAY_FADE_DIP, HistoryItemLayout, KeyRole,
+    ProgKey, ProgToggle, SIDEBAR_RADIUS_DIP, SciKey,
 };
+use super::menus::category_label;
 
 /// Quantized display sizes (DIPs) avoiding font glyph cache churn during rapid digit entry.
 pub(crate) const DISPLAY_SIZES_DIP: [f32; 7] = [48.0, 44.0, 40.0, 36.0, 32.0, 28.0, 26.0];
@@ -177,6 +180,7 @@ pub(crate) struct CalcView<'a> {
     pub(crate) rpn_z: Option<&'a str>,
     pub(crate) rpn_y: Option<&'a str>,
     pub(crate) prog: Option<&'a ProgrammerState>,
+    pub(crate) convert: Option<&'a ConvertState>,
     pub(crate) tooltip: Option<(RectF, &'a str)>,
     pub(crate) focused_window: bool,
     pub(crate) modal_open: bool,
@@ -364,6 +368,24 @@ impl CalcScene {
             return;
         }
 
+        // Bidirectional Convert dual-display overlay (`+58 DIP` height).
+        if let (Some(cl), Some(conv)) = (&layout.convert, view.convert) {
+            self.draw_convert_display(canvas, text, view, cl, conv, palette, ox, oy);
+            if view.angle_unit == AngleUnit::Rad
+                && let Some(br) = layout.angle_badge_rect
+            {
+                text.draw_text_in_rect(
+                    canvas,
+                    str_tbl.label_rad,
+                    shift_rect(br, ox, oy),
+                    FontFace::Semibold,
+                    (11.0 * s).round(),
+                    palette.text_secondary,
+                );
+            }
+            return;
+        }
+
         // RPN stack upper registers (`Z`, `Y`) when RPN mode is active.
         if let (Some(zr), Some(z_text)) = (layout.rpn_z_rect, view.rpn_z) {
             text.draw_text_right(
@@ -518,6 +540,236 @@ impl CalcScene {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_convert_display(
+        &self,
+        canvas: &mut Canvas<'_>,
+        text: &mut TextEngine,
+        view: &CalcView<'_>,
+        cl: &ConvertLayout,
+        conv: &ConvertState,
+        palette: CalcPalette,
+        ox: f32,
+        oy: f32,
+    ) {
+        let s = view.layout.scale;
+        let t = calculator_strings_in(view.lang);
+        let labels = FnLabels::for_language(view.lang);
+        let is_currency = conv.category == UnitCategory::Currency;
+        let offline = is_currency && conv.rates_updated_unix_s.is_none();
+
+        // Category picker pill (`Moeda ▾`, etc.).
+        let cat_r = shift_rect(cl.category_btn, ox, oy);
+        let cat_bg = if view.pressed == Some(CalcHit::ConvertCategory) {
+            palette.header_btn_pressed
+        } else if view.hovered == Some(CalcHit::ConvertCategory) {
+            palette.header_btn_hover
+        } else {
+            palette.header_btn_rest
+        };
+        canvas.fill_rounded_rect(cat_r, cat_r.height * 0.5, cat_bg);
+        if view.kb_focus == Some(CalcHit::ConvertCategory) {
+            canvas.focus_ring(cat_r, cat_r.height * 0.5, with_alpha(palette.focus_ring, 0.85), s);
+        }
+        let cat_lbl = category_label(conv.category, view.lang);
+        let cat_text_r = RectF::new(cat_r.x + 8.0 * s, cat_r.y, (cat_r.width - 22.0 * s).max(1.0), cat_r.height);
+        text.draw_text_in_rect(
+            canvas,
+            cat_lbl,
+            cat_text_r,
+            FontFace::Semibold,
+            (10.0 * s).round(),
+            palette.text_primary,
+        );
+        draw_chevron_down_icon(canvas, cat_r.right() - 9.0 * s, cat_r.center_y(), s, palette.text_secondary);
+
+        // Status indicator (`≈`, offline, or date on wide Scientific window).
+        if is_currency {
+            let st_r = shift_rect(cl.status_rect, ox, oy);
+            let status_text = if st_r.width >= 130.0 * s {
+                if let Some(date) = &conv.rates_date {
+                    t.currency_updated_fmt.replace("{0}", date)
+                } else {
+                    t.currency_offline.to_string()
+                }
+            } else if offline {
+                "≈".to_string()
+            } else {
+                String::new()
+            };
+            if !status_text.is_empty() {
+                text.draw_text_right(
+                    canvas,
+                    &status_text,
+                    st_r,
+                    FontFace::Regular,
+                    (10.0 * s).round(),
+                    palette.text_secondary,
+                );
+            }
+        }
+
+        // Evaluate active expression and compute converted partner value.
+        let (from_val, to_val) = conv.compute_pair(view.angle_unit);
+        let fmt_val = |opt: Option<calc_core::CalcDecimal>, show_approx: bool| -> String {
+            let Some(v) = opt else {
+                return t.error_generic.to_string();
+            };
+            if !v.is_finite() {
+                return if v.kind() == DecimalKind::Undefined {
+                    t.error_undefined
+                } else {
+                    t.error_generic
+                }
+                .to_string();
+            }
+            let opts = if is_currency {
+                FormatOptions::basic(view.lang, view.use_thousands, Some(2))
+            } else {
+                FormatOptions::basic(view.lang, view.use_thousands, None)
+            };
+            let s_val = v.format(opts).unwrap_or_else(|| t.error_generic.to_string());
+            if show_approx { format!("≈ {s_val}") } else { s_val }
+        };
+
+        let units = conv.category.units();
+        let draw_field = |c: &mut Canvas<'_>,
+                          text: &mut TextEngine,
+                          card_local: RectF,
+                          unit_local: RectF,
+                          val_local: RectF,
+                          unit_idx: usize,
+                          active: bool,
+                          field_hit: CalcHit,
+                          unit_hit: CalcHit,
+                          value_str: &str| {
+            let cr = shift_rect(card_local, ox, oy);
+            let ur = shift_rect(unit_local, ox, oy);
+            let vr = shift_rect(val_local, ox, oy);
+            let bg = if active { palette.sci_toggled } else { palette.sci_rest };
+            c.fill_rounded_rect(cr, 10.0 * s, bg);
+            c.stroke_rounded_rect_specular(
+                cr,
+                10.0 * s,
+                if active { palette.sci_toggled_rim } else { palette.header_btn_border },
+                with_alpha(palette.header_btn_border, 0.35),
+            );
+            if active {
+                let bar = RectF::new(cr.x + 2.0 * s, cr.y + 8.0 * s, 2.5 * s, cr.height - 16.0 * s);
+                c.fill_rounded_rect(bar, 1.25 * s, palette.op_rest);
+            }
+            if view.kb_focus == Some(field_hit) {
+                c.focus_ring(cr, 10.0 * s, with_alpha(palette.focus_ring, 0.85), s);
+            }
+
+            let ubg = if view.pressed == Some(unit_hit) {
+                palette.header_btn_pressed
+            } else if view.hovered == Some(unit_hit) {
+                palette.header_btn_hover
+            } else {
+                palette.header_btn_rest
+            };
+            c.fill_rounded_rect(ur, 6.0 * s, ubg);
+            if view.kb_focus == Some(unit_hit) {
+                c.focus_ring(ur, 6.0 * s, with_alpha(palette.focus_ring, 0.85), s);
+            }
+            let spec = units.get(unit_idx).copied().unwrap_or(units[0]);
+            let ulbl = if is_currency { spec.code } else { spec.symbol };
+            let utext_r = RectF::new(ur.x + 6.0 * s, ur.y, (ur.width - 19.0 * s).max(1.0), ur.height);
+            text.draw_text_in_rect(
+                c,
+                ulbl,
+                utext_r,
+                FontFace::Semibold,
+                (11.0 * s).round(),
+                palette.text_primary,
+            );
+            draw_chevron_down_icon(c, ur.right() - 8.0 * s, ur.center_y(), s, palette.text_secondary);
+
+            let vclip = ClipRect::from_rect_f(vr).intersect(c.clip);
+            if !vclip.is_empty() {
+                let mut vsub = c.with_clip(vclip);
+                let mut sz = (15.0 * s).round();
+                for dip in [24.0f32, 21.0, 18.0, 15.0] {
+                    let cand = (dip * s).round();
+                    sz = cand;
+                    if text.measure_width(value_str, FontFace::Regular, cand) <= vr.width {
+                        break;
+                    }
+                }
+                text.draw_text_right(
+                    &mut vsub,
+                    value_str,
+                    vr,
+                    FontFace::Regular,
+                    sz,
+                    if active { palette.text_primary } else { palette.text_secondary },
+                );
+            }
+        };
+
+        let from_str = if conv.active_field == ConvertField::From {
+            let plain = conv.from_expr.format_plain(view.lang, view.use_thousands, &labels);
+            if plain.is_empty() { "0".to_string() } else { plain }
+        } else {
+            fmt_val(from_val, offline)
+        };
+        let to_str = if conv.active_field == ConvertField::To {
+            let plain = conv.to_expr.format_plain(view.lang, view.use_thousands, &labels);
+            if plain.is_empty() { "0".to_string() } else { plain }
+        } else {
+            fmt_val(to_val, offline)
+        };
+
+        draw_field(
+            canvas,
+            text,
+            cl.from_card,
+            cl.from_unit_btn,
+            cl.from_value_rect,
+            conv.from_unit,
+            conv.active_field == ConvertField::From,
+            CalcHit::ConvertFromField,
+            CalcHit::ConvertFromUnit,
+            &from_str,
+        );
+        draw_field(
+            canvas,
+            text,
+            cl.to_card,
+            cl.to_unit_btn,
+            cl.to_value_rect,
+            conv.to_unit,
+            conv.active_field == ConvertField::To,
+            CalcHit::ConvertToField,
+            CalcHit::ConvertToUnit,
+            &to_str,
+        );
+
+        // Floating `⇅` swap pill bridging the seam between `from_unit_btn` and `to_unit_btn`.
+        let sr = shift_rect(cl.swap_btn, ox, oy);
+        let halo = RectF::new(sr.x - 1.5 * s, sr.y - 1.5 * s, sr.width + 3.0 * s, sr.height + 3.0 * s);
+        canvas.fill_rounded_rect(halo, halo.height * 0.5, palette.body);
+        let sbg = if view.pressed == Some(CalcHit::ConvertSwap) {
+            palette.op_pressed
+        } else if view.hovered == Some(CalcHit::ConvertSwap) {
+            palette.op_hover
+        } else {
+            palette.header_btn_rest
+        };
+        canvas.fill_rounded_rect(sr, sr.height * 0.5, sbg);
+        canvas.stroke_rounded_rect_specular(
+            sr,
+            sr.height * 0.5,
+            palette.header_btn_border,
+            with_alpha(palette.header_btn_border, 0.4),
+        );
+        if view.kb_focus == Some(CalcHit::ConvertSwap) {
+            canvas.focus_ring(sr, sr.height * 0.5, with_alpha(palette.focus_ring, 0.85), s);
+        }
+        draw_swap_icon(canvas, sr.center_x(), sr.center_y(), s, palette.text_primary);
     }
 
     fn draw_prog_display(
@@ -1713,6 +1965,34 @@ fn draw_mode_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, color: u32) {
             }
         }
         frame.min(screen).min(dots)
+    });
+}
+
+fn draw_chevron_down_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, color: u32) {
+    let t = (0.7 * s).max(0.65);
+    let b = RectF::new(cx - 5.0 * s, cy - 4.0 * s, 10.0 * s, 8.0 * s);
+    c.fill_sdf(b, color, |x, y| {
+        seg_dist(x, y, cx - 3.0 * s, cy - 1.3 * s, cx, cy + 1.8 * s)
+            .min(seg_dist(x, y, cx, cy + 1.8 * s, cx + 3.0 * s, cy - 1.3 * s))
+            - t
+    });
+}
+
+fn draw_swap_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, color: u32) {
+    let t = (0.68 * s).max(0.62);
+    let b = RectF::new(cx - 8.0 * s, cy - 7.0 * s, 16.0 * s, 14.0 * s);
+    c.fill_sdf(b, color, |x, y| {
+        let lx = cx - 3.0 * s;
+        let rx = cx + 3.0 * s;
+        let top = cy - 4.0 * s;
+        let bot = cy + 4.0 * s;
+        let up_shaft = seg_dist(x, y, lx, bot, lx, top);
+        let up_l = seg_dist(x, y, lx, top, lx - 2.1 * s, top + 2.2 * s);
+        let up_r = seg_dist(x, y, lx, top, lx + 2.1 * s, top + 2.2 * s);
+        let dn_shaft = seg_dist(x, y, rx, top, rx, bot);
+        let dn_l = seg_dist(x, y, rx, bot, rx - 2.1 * s, bot - 2.2 * s);
+        let dn_r = seg_dist(x, y, rx, bot, rx + 2.1 * s, bot - 2.2 * s);
+        up_shaft.min(up_l).min(up_r).min(dn_shaft).min(dn_l).min(dn_r) - t
     });
 }
 

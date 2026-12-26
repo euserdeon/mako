@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Consumed by calculator/mod.rs in Commit 5.4.
 //! Offline-first currency exchange-rate cache and on-demand ephemeral WinHTTP fetcher.
 //!
 //! Zero background threads and zero network activity outside the *Currency* category:
@@ -11,8 +10,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use calc_core::RATES_STALE_SECS;
 
 use super::layered_host::CalcWakeHandle;
 
@@ -29,8 +26,9 @@ pub(crate) struct CachedRates {
 }
 
 impl CachedRates {
+    #[cfg(test)]
     pub(crate) fn is_stale(&self, now_unix_s: i64) -> bool {
-        now_unix_s.saturating_sub(self.updated_unix_s) >= RATES_STALE_SECS
+        now_unix_s.saturating_sub(self.updated_unix_s) >= calc_core::RATES_STALE_SECS
     }
 
     pub(crate) fn to_json(&self) -> Option<String> {
@@ -135,7 +133,7 @@ pub(crate) fn save_rates_cache(path: &Path, cached: &CachedRates) -> std::io::Re
     }
     let json = cached
         .to_json()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "encode rates"))?;
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)
@@ -170,6 +168,7 @@ pub(crate) fn spawn_refresh_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calc_core::RATES_STALE_SECS;
 
     #[test]
     fn parses_frankfurter_usd_and_eur_base_payloads_and_rejects_bad_data() {
