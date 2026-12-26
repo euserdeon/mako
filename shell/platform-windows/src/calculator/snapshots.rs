@@ -231,6 +231,7 @@ fn render_snapshot(
         has_memory: engine.has_memory(),
         rpn_z: rpn_z_str.as_deref(),
         rpn_y: rpn_y_str.as_deref(),
+        prog: None,
         tooltip,
         focused_window: true,
         modal_open: false,

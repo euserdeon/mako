@@ -323,7 +323,6 @@ pub(crate) enum ProgKey {
     Equals,
 }
 
-#[allow(dead_code)] // Consumed by scene.rs / mod.rs in Commit 4.3.
 impl ProgKey {
     pub(crate) const fn role(self) -> KeyRole {
         match self {
@@ -411,7 +410,6 @@ impl ProgKey {
 }
 
 /// Geometry belonging strictly to the Programmer mode (`516×456` / `516×526` DIP).
-#[allow(dead_code)] // Consumed by scene.rs / mod.rs in Commit 4.3.
 #[derive(Debug, Clone)]
 pub(crate) struct ProgLayout {
     pub(crate) base_rows: [(ProgBase, RectF); 4],
@@ -534,6 +532,7 @@ impl CalcLayout {
 
     /// Builds snapped geometry supporting continuous Basic ↔ Scientific morph (`sci_mode_t`)
     /// and the optional `+46 DIP` RPN stack overlay (`Z / Y / X` + 3 pills).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_mode(
         scale: f32,
