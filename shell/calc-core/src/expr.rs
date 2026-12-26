@@ -37,7 +37,7 @@ impl BinaryOp {
             Self::Div => "÷",
             Self::Pow => "^",
             Self::YRoot => "ʸ√",
-            Self::LogBase => "logᵧ",
+            Self::LogBase => "log_",
             Self::Ee => "e",
             Self::Mod => "mod",
         }
