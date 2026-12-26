@@ -370,7 +370,7 @@ pub(crate) use clipboard::{ClipAsk, show_clipboard_panel};
 pub use clock::show_clock_calendar_panel;
 pub use dialogs::{
     Answer, WelcomeOutcome, show_about_mako_dialog, show_allow_tools_dialog, show_choice_dialog,
-    show_confirm_dialog, show_force_quit_dialog, show_info_card_dialog, show_welcome_dialog,
+    show_confirm_dialog, show_confirm_dialog_styled, show_force_quit_dialog, show_info_card_dialog, show_welcome_dialog,
 };
 pub use emoji::prepare_emoji_picker;
 pub(crate) use emoji::show_emoji_picker;

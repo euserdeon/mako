@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use mako_ui::sdf::rounded_rect_sdf;
 use mako_ui::{Canvas, RectF};
-use shell_core::{ScreenRect, WindowId};
+use shell_core::ScreenRect;
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
 };
@@ -272,8 +272,6 @@ impl CalcWakeHandle {
 /// Context passed from [`LayeredCalcHost`] into [`CalcHostHandler`] callbacks.
 pub(crate) struct CalcHostCtx<'a> {
     hwnd: HWND,
-    pub(crate) window_id: WindowId,
-    pub(crate) body_origin_screen: (i32, i32),
     pub(crate) wake: CalcWakeHandle,
     needs_present: &'a mut bool,
     full_redraw: &'a mut bool,
@@ -303,11 +301,6 @@ impl CalcHostCtx<'_> {
     #[inline]
     pub(crate) fn request_quit(&mut self) {
         *self.request_quit = true;
-    }
-
-    #[inline]
-    pub(crate) fn hwnd(&self) -> HWND {
-        self.hwnd
     }
 
     pub(crate) fn minimize(&self) {
@@ -416,11 +409,8 @@ impl<H: CalcHostHandler> HostState<H> {
     }
 
     fn with_handler<R>(&mut self, f: impl FnOnce(&mut H, &mut CalcHostCtx<'_>) -> R) -> R {
-        let origin = self.body_origin_screen();
         let mut ctx = CalcHostCtx {
             hwnd: self.hwnd,
-            window_id: WindowId(self.hwnd.0 as usize as u64),
-            body_origin_screen: origin,
             wake: CalcWakeHandle(self.hwnd.0 as isize),
             needs_present: &mut self.needs_present,
             full_redraw: &mut self.full_redraw,

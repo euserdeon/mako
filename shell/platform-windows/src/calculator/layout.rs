@@ -28,8 +28,6 @@ pub(crate) const SIDEBAR_SPAN_DIP: f32 = SIDEBAR_WIDTH_DIP + SIDEBAR_INSET_DIP;
 pub(crate) const SIDEBAR_RADIUS_DIP: f32 = 18.0;
 /// Circular header glass button size (DIPs).
 pub(crate) const HEADER_BTN_SIZE_DIP: f32 = 30.0;
-/// Height of the top drag/header strip (DIPs).
-pub(crate) const HEADER_HEIGHT_DIP: f32 = 44.0;
 /// Height of one History bucket header row (DIPs).
 pub(crate) const HISTORY_HEADER_H_DIP: f32 = 24.0;
 /// Height of one History entry row (DIPs).
@@ -141,9 +139,7 @@ pub(crate) struct CalcLayout {
     pub(crate) body_w_dip: f32,
     pub(crate) body_h_dip: f32,
     pub(crate) body_rect: RectF,
-    pub(crate) sidebar_t: f32,
     pub(crate) sidebar_card: Option<RectF>,
-    pub(crate) sidebar_clip: Option<RectF>,
     pub(crate) sidebar_list_rect: Option<RectF>,
     pub(crate) history_items: Vec<HistoryItemLayout>,
     pub(crate) history_content_h: f32,
@@ -153,11 +149,9 @@ pub(crate) struct CalcLayout {
     pub(crate) trash_btn: Option<RectF>,
     pub(crate) overflow_btn: Option<RectF>,
     pub(crate) mode_btn: RectF,
-    pub(crate) main_origin_x: f32,
     pub(crate) secondary_display: RectF,
     pub(crate) primary_display: RectF,
     pub(crate) keys: [KeyRect; 20],
-    pub(crate) header_drag_max_y: f32,
 }
 
 impl CalcLayout {
@@ -192,7 +186,6 @@ impl CalcLayout {
                 (body_h_dip - SIDEBAR_INSET_DIP * 2.0) * scale,
             ))
         });
-        let sidebar_clip = sidebar_card;
 
         // Traffic lights & header controls relocate into the sidebar once it opens (`pasted-image-1.png`).
         let metrics = TrafficLightMetrics::MACOS_STANDARD;
@@ -340,9 +333,7 @@ impl CalcLayout {
             body_w_dip,
             body_h_dip,
             body_rect,
-            sidebar_t: t,
             sidebar_card,
-            sidebar_clip,
             sidebar_list_rect,
             history_items,
             history_content_h,
@@ -352,11 +343,9 @@ impl CalcLayout {
             trash_btn,
             overflow_btn,
             mode_btn,
-            main_origin_x,
             secondary_display,
             primary_display,
             keys,
-            header_drag_max_y: (HEADER_HEIGHT_DIP * scale).round(),
         }
     }
 
@@ -369,6 +358,7 @@ impl CalcLayout {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn key_rect(&self, key: BasicKey) -> RectF {
         self.keys
             .iter()

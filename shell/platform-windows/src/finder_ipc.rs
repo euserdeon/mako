@@ -7,14 +7,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shell_ipc::{
-    ActivityMessage, CalendarMessage, DesktopMessage, DockMessage, FinderMessage, MediaMessage,
-    NotesMessage, SettingsMessage, SpaceMessage, default_activity_pipe_name,
-    default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name,
-    default_media_pipe_name, default_notes_pipe_name, default_pipe_name,
-    default_settings_pipe_name, default_space_pipe_name,
+    ActivityMessage, CalculatorMessage, CalendarMessage, DesktopMessage, DockMessage,
+    FinderMessage, MediaMessage, NotesMessage, SettingsMessage, SpaceMessage,
+    default_activity_pipe_name, default_calculator_pipe_name, default_calendar_pipe_name,
+    default_desktop_pipe_name, default_dock_pipe_name, default_media_pipe_name,
+    default_notes_pipe_name, default_pipe_name, default_settings_pipe_name,
+    default_space_pipe_name,
 };
 
 use crate::app_window::AppWakeHandle;
+use crate::calculator::layered_host::CalcWakeHandle;
 use crate::control::pipe::{Listener, Message, Stop, Turn};
 use crate::finder_window::FinderWakeHandle;
 use crate::probe_dwm_visual::capture_log;
@@ -211,6 +213,19 @@ impl MediaIpcServer {
     pub fn start(tx: Sender<MediaMessage>, wake: AppWakeHandle) -> Option<Self> {
         let hear = hand_over(tx, move || wake.wake());
         let listener = PipeListener::start(&default_media_pipe_name(), hear, capture_log)?;
+        Some(Self { _listener: listener })
+    }
+}
+
+/// Listens on `\\.\pipe\mako-calculator-<user>` for Mako Calculator (zero-D3D11 host).
+pub struct CalculatorIpcServer {
+    _listener: PipeListener,
+}
+
+impl CalculatorIpcServer {
+    pub(crate) fn start(tx: Sender<CalculatorMessage>, wake: CalcWakeHandle) -> Option<Self> {
+        let hear = hand_over(tx, move || wake.wake());
+        let listener = PipeListener::start(&default_calculator_pipe_name(), hear, capture_log)?;
         Some(Self { _listener: listener })
     }
 }
