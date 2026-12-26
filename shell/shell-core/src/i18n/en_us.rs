@@ -259,6 +259,7 @@ mako-ctl: controls the Mako that is running, while Settings \u{2192} General \u{
   launcher open|close [--display N]       the launcher
   switcher open|next|previous|pick|close  Alt+Tab (open takes --display N)
   settings open [PAGE]|close              Settings
+  calculator open|close                   Calculator
   window activate|minimize|restore HWND   a window the Dock lists
   dock show|hide|auto                     the Dock, for a minute at most
   trace SECONDS                           writes every frame to the logs (up to 60)

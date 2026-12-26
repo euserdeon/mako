@@ -1826,6 +1826,12 @@ mod windows_app {
                 ControlCommand::Settings { open: false, .. } => {
                     spawn_tell_settings(SettingsMessage::Close);
                 }
+                ControlCommand::Calculator { open: true } => {
+                    spawn_open_calculator(CalculatorMessage::Focus);
+                }
+                ControlCommand::Calculator { open: false } => {
+                    spawn_open_calculator(CalculatorMessage::Close);
+                }
                 ControlCommand::Window { action, hwnd } => {
                     self.control_window(action, WindowId(hwnd))?;
                 }

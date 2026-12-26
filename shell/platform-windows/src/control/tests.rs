@@ -109,6 +109,8 @@ fn what_is_unknown_too_long_or_malformed_does_not_get_through() {
         (br#"{"type":"set_run_as_admin","enabled":true}"#, Refusal::Unknown),
         (br#"{"type":"quit","exe":"other.exe"}"#, Refusal::Malformed),
         (br#"{"type":"restart","args":["--config","x"]}"#, Refusal::Malformed),
+        (br#"{"type":"calculator","open":true,"expr":"1+1"}"#, Refusal::Malformed),
+        (br#"{"type":"calculator","path":"x"}"#, Refusal::Malformed),
         (br#"["quit"]"#, Refusal::Malformed),
         (br#""quit""#, Refusal::Malformed),
         (br#"{"type":"quit""#, Refusal::Malformed),

@@ -34,6 +34,7 @@ pub fn command(words: &[&str]) -> Option<ControlCommand> {
         }
         ["settings", way] => C::Settings { open: opens(way)?, page: None },
         ["settings", "open", page] => C::Settings { open: true, page: Some(page_named(page)?) },
+        ["calculator", way] => C::Calculator { open: opens(way)? },
         ["window", action, hwnd] => {
             let action = match action {
                 "activate" => WindowAction::Activate,
@@ -125,6 +126,8 @@ mod tests {
                 C::Settings { open: true, page: Some(SettingsPage::DesktopDock) },
             ),
             ("settings close", C::Settings { open: false, page: None }),
+            ("calculator open", C::Calculator { open: true }),
+            ("calculator close", C::Calculator { open: false }),
             ("window minimize 0x1A", C::Window { action: WindowAction::Minimize, hwnd: 26 }),
             ("window activate 26", C::Window { action: WindowAction::Activate, hwnd: 26 }),
             ("dock hide", C::Dock { hold: DockHold::Hide }),
@@ -150,6 +153,10 @@ mod tests {
             "switcher next --display 0",
             "settings open C:\\x",
             "settings close general",
+            "calculator",
+            "calculator run",
+            "calculator open --display 0",
+            "calculator open 1+1",
             "window close 26",
             "window activate 0",
             "window activate explorer",

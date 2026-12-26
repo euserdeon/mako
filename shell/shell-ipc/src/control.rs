@@ -62,6 +62,8 @@ pub enum ControlCommand {
         #[serde(default)]
         page: Option<SettingsPage>,
     },
+    /// Opens or closes Mako Calculator.
+    Calculator { open: bool },
     /// What a click in the Dock does to a window, one of those the Dock lists.
     Window { action: WindowAction, hwnd: u64 },
     Dock { hold: DockHold },
@@ -70,7 +72,7 @@ pub enum ControlCommand {
 }
 
 impl ControlCommand {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "status",
         "threads",
         "quit",
@@ -79,6 +81,7 @@ impl ControlCommand {
         "launcher",
         "switcher",
         "settings",
+        "calculator",
         "window",
         "dock",
         "trace",
@@ -330,6 +333,8 @@ mod tests {
             ControlCommand::Launcher { open: true, display: Some(1) },
             ControlCommand::Launcher { open: false, display: None },
             ControlCommand::Settings { open: true, page: None },
+            ControlCommand::Calculator { open: true },
+            ControlCommand::Calculator { open: false },
             ControlCommand::Trace { seconds: MAX_TRACE_SECONDS },
         ];
         all.extend(
@@ -400,6 +405,8 @@ mod tests {
             r#"{"type":"window","action":"activate","hwnd":"1"}"#,
             r#"{"type":"window","action":"activate","hwnd":-1}"#,
             r#"{"type":"settings","open":true,"page":"../../x"}"#,
+            r#"{"type":"calculator","open":true,"expr":"1+1"}"#,
+            r#"{"type":"calculator","path":"x"}"#,
             r#"{"type":"status"} {"type":"quit"}"#,
             "{\"type\":\"status\"}\n{\"type\":\"quit\"}\n",
             r#"{"type":"status","type":"quit"}"#,

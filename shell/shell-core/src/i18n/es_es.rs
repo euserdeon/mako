@@ -259,6 +259,7 @@ mako-ctl: controla el Mako que está abierto, con Ajustes \u{2192} General \u{21
   launcher open|close [--display N]       el Launcher
   switcher open|next|previous|pick|close  Alt+Tab (open admite --display N)
   settings open [PÁGINA]|close            los Ajustes
+  calculator open|close                   la Calculadora
   window activate|minimize|restore HWND   una ventana que muestra el Dock
   dock show|hide|auto                     el Dock, durante un minuto como máximo
   trace SEGUNDOS                          guarda cada fotograma en los registros (hasta 60)
